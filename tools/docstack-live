@@ -13,9 +13,10 @@ voicectl runtime link must point into it. A main commit that only touches files
 outside plugins/docstack (such as this tool) does not make the install stale.
 
 Facts this tool depends on, each observed on this machine (Nov 2026):
-- A marketplace added with --git-ref is pinned to the resolved commit. Reindexing
-  a pinned marketplace never moves it, so refresh replaces a pinned record with
-  an unpinned one. Removing a marketplace also drops its installed plugin.
+- `agent plugin marketplace add` pins the record to the commit main resolves to,
+  with or without --git-ref. Reindexing a pinned record never moves it. So
+  refresh re-adds the marketplace when its pin is not origin/main, which pins
+  it at the new main. Removing a marketplace also drops its installed plugin.
 - The `agent` CLI has no non-interactive install or update. The installed plugin
   details screen offers only Uninstall, so refresh reinstalls through the
   interactive /plugins screen, driven in a pty with text checks at every step.
@@ -174,12 +175,13 @@ def status() -> int:
     sha, expected = main_tree()
     rows.append(("origin/main", True, f"{sha[:12]} ({len(expected)} plugin files)"))
 
+    # One record only. Its pin may trail main when main moved outside the plugin;
+    # the content row below is the real test.
     records = marketplace_records()
-    pinned = [r["name"] for r in records if r.get("gitRef")]
     rows.append((
-        "marketplace",
-        len(records) == 1 and not pinned,
-        ", ".join(f"{r['name']}{' pinned ' + r['gitRef'][:12] if r.get('gitRef') else ' tracks default branch'}" for r in records)
+        "one marketplace record",
+        len(records) == 1,
+        ", ".join(f"{r['name']} pinned {str(r.get('gitRef') or 'none')[:12]}" for r in records)
         or "no marketplace for the repo",
     ))
 
@@ -365,10 +367,14 @@ def tui_install(tui: AgentTui, marketplace: str) -> None:
 # refresh
 # --------------------------------------------------------------------------
 
-def ensure_unpinned_marketplace() -> tuple[str, bool]:
-    """Leave exactly one unpinned marketplace for the repo. Return (name, replaced)."""
+def ensure_marketplace_at(sha: str) -> tuple[str, bool]:
+    """Leave exactly one marketplace record, pinned at `sha`. Return (name, replaced).
+
+    A record with no pin (added from the IDE panel) tracks the default branch and
+    is kept. Any other mismatch is removed and re-added, which pins at main.
+    """
     records = marketplace_records()
-    if len(records) == 1 and not records[0].get("gitRef"):
+    if len(records) == 1 and records[0].get("gitRef") in (sha, None):
         run([str(AGENT), "plugin", "marketplace", "update", records[0]["name"]])
         return records[0]["name"], False
     for rec in records:
@@ -376,8 +382,8 @@ def ensure_unpinned_marketplace() -> tuple[str, bool]:
         run([str(AGENT), "plugin", "marketplace", "remove", rec["name"]])
     run([str(AGENT), "plugin", "marketplace", "add", REPO_URL])
     records = marketplace_records()
-    if len(records) != 1 or records[0].get("gitRef"):
-        raise RuntimeError(f"marketplace re-add did not leave one unpinned record: {records}")
+    if len(records) != 1 or records[0].get("gitRef") not in (sha, None):
+        raise RuntimeError(f"marketplace re-add did not pin at origin/main {sha[:12]}: {records}")
     return records[0]["name"], True
 
 
@@ -422,8 +428,14 @@ def refresh() -> int:
     print(f"refresh: target origin/main {sha[:12]}")
     if claude_docstack():
         run(["claude", "plugin", "uninstall", f"{PLUGIN_NAME}@{PLUGIN_NAME}"], check=False)
-    name, replaced = ensure_unpinned_marketplace()
-    print(f"refresh: marketplace {name} tracks the default branch (replaced={replaced})")
+    log = ide_log_state()
+    loaded = Path(log["loaded_path"]) if log["loaded_path"] else None
+    if loaded and loaded.is_dir() and compare_install(loaded, expected)[:2] == (0, 0):
+        print("refresh: the IDE already runs content equal to origin/main; checking the rest")
+        ensure_runtime(loaded)
+        return status()
+    name, replaced = ensure_marketplace_at(sha)
+    print(f"refresh: marketplace {name} pinned at origin/main (replaced={replaced})")
 
     current = wait_for_cache(expected, 20 if not replaced else 0)
     if current is None:
