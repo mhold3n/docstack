@@ -2,17 +2,25 @@
 """Minimal stdio MCP server for dynamic voice corpus (voicectl wrappers).
 
 Agent note: framing lives in ``stdio_rpc`` (NDJSON for Cursor + Content-Length
-for acceptance). Never print diagnostics on stdout.
+for acceptance). Never print diagnostics on stdout. ``main`` catches
+``stdio_rpc.FrameError`` so a bad frame becomes a JSON-RPC error and the
+process keeps serving; it must not exit on parse failure.
 
 Corpus root is ``CURSOR_VOICE_ROOT`` (default ``~/.cursor/voice``), not the
 plugin install path beside this file. Runtime code lives under the plugin;
 user references/caches stay at VoiceRoot.
+
+Job ids hash a length-prefixed (path, text). Finished jobs are evicted when a
+new job is created (keep every running job; at most 32 finished; drop finished
+jobs older than one hour). ``wait_sec`` of 0 is a non-blocking poll; missing
+``wait_sec`` still defaults to 25 and the wait is capped at ``_WAIT_MAX_SEC``.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
 import threading
 import time
@@ -72,8 +80,10 @@ TOOLS = [
     {
         "name": "get_review",
         "description": (
-            "Wait up to wait_sec (default 25, max 40) for a start_review job. "
-            "Returns {status: running, elapsed_sec} or {status: done, result}."
+            "Wait up to wait_sec seconds (default 25, max 40; 0 polls without "
+            "blocking) for a start_review job. Returns one of four statuses: "
+            "running ({job_id, elapsed_sec}), done ({job_id, result}), "
+            "failed ({job_id, error}), or unknown ({error})."
         ),
         "inputSchema": {
             "type": "object",
@@ -123,10 +133,63 @@ TOOLS = [
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
 _WAIT_MAX_SEC = 40.0
+# Finished-job table: running jobs are never dropped. Tests monkeypatch these.
+_FINISHED_MAX = 32
+_FINISHED_MAX_AGE_SEC = 3600.0
+
+
+def _encode_job_key(path: str, text: str) -> bytes:
+    """Length-prefixed (path, text). An embedded NUL cannot collide two pairs.
+
+    The old ``f"{path}\\0{text}"`` encoding made
+    ``start_review("bar\\0baz", "foo")`` and ``start_review("baz", "foo\\0bar")``
+    the same job.
+    """
+    path_b = path.encode("utf-8")
+    text_b = text.encode("utf-8")
+    return (
+        len(path_b).to_bytes(8, "big")
+        + path_b
+        + len(text_b).to_bytes(8, "big")
+        + text_b
+    )
+
+
+def _job_id_for(path: str, text: str) -> str:
+    """Stable 16-hex id for one (path, text) pair."""
+    return hashlib.sha256(_encode_job_key(path, text)).hexdigest()[:16]
+
+
+def _evict_finished_locked(now: float) -> None:
+    """Drop finished jobs older than 1 hour, then keep at most 32 finished.
+
+    Caller must hold ``_JOBS_LOCK``. Running jobs are never evicted. Called
+    whenever a job is created, not when a running job is reused.
+    """
+    drop: list[str] = []
+    finished: list[tuple[float, str]] = []
+    for jid, job in _JOBS.items():
+        if job.get("status") == "running":
+            continue
+        finished_at = float(job.get("finished") or job.get("started") or 0.0)
+        if now - finished_at > _FINISHED_MAX_AGE_SEC:
+            drop.append(jid)
+        else:
+            finished.append((finished_at, jid))
+    for jid in drop:
+        del _JOBS[jid]
+    if len(finished) > _FINISHED_MAX:
+        finished.sort()
+        for _, jid in finished[: len(finished) - _FINISHED_MAX]:
+            del _JOBS[jid]
 
 
 def _run_job(job_id: str, text: str, path: str) -> None:
-    """Thread body: run the full review and store the result or the error."""
+    """Thread body: run the full review and store the result or the error.
+
+    If the job was cleared from the table (tests, or a future restart of this
+    row) the result is dropped rather than crashing the thread.
+    """
     try:
         outcome: dict[str, Any] = {
             "status": "done",
@@ -135,13 +198,16 @@ def _run_job(job_id: str, text: str, path: str) -> None:
     except Exception as exc:  # noqa: BLE001  stored, then surfaced by get_review
         outcome = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
     with _JOBS_LOCK:
-        _JOBS[job_id].update(outcome)
-        _JOBS[job_id]["finished"] = time.time()
+        job = _JOBS.get(job_id)
+        if job is None:
+            return
+        job.update(outcome)
+        job["finished"] = time.time()
 
 
 def start_review(text: str, path: str) -> dict[str, Any]:
     """Create the job for (path, text) unless one already exists."""
-    job_id = hashlib.sha256(f"{path}\0{text}".encode()).hexdigest()[:16]
+    job_id = _job_id_for(path, text)
     with _JOBS_LOCK:
         existing = _JOBS.get(job_id)
         # Reuse only a job still running. A finished job may predate an edit to
@@ -149,6 +215,7 @@ def start_review(text: str, path: str) -> dict[str, Any]:
         # its inputs are unchanged.
         if existing and existing["status"] == "running":
             return {"job_id": job_id, "status": "running", "reused": True}
+        _evict_finished_locked(time.time())
         _JOBS[job_id] = {"status": "running", "started": time.time()}
     threading.Thread(
         target=_run_job, args=(job_id, text, path), daemon=True, name=f"review-{job_id}"
@@ -157,7 +224,12 @@ def start_review(text: str, path: str) -> dict[str, Any]:
 
 
 def get_review(job_id: str, wait_sec: float) -> dict[str, Any]:
-    """Poll a job for up to ``wait_sec`` seconds (capped below the MCP limit)."""
+    """Poll a job for up to ``wait_sec`` seconds (capped below the MCP limit).
+
+    ``wait_sec`` 0 (or 0.0) returns on the first check: running, done, failed,
+    or unknown. The 0.5s sleep only runs when the deadline is still in the
+    future, so a poll does not wait half a second.
+    """
     deadline = time.time() + max(0.0, min(wait_sec, _WAIT_MAX_SEC))
     while True:
         with _JOBS_LOCK:
@@ -172,7 +244,27 @@ def get_review(job_id: str, wait_sec: float) -> dict[str, Any]:
         time.sleep(0.5)
 
 
+def _wait_sec_from_args(args: dict) -> float:
+    """Parse get_review's wait_sec. Missing → 25; 0 is a poll; NaN/negative → 0.
+
+    Agent note: do not use ``args.get("wait_sec") or 25``. 0 and 0.0 are valid
+    non-blocking polls and must not be replaced by the default. Non-numeric
+    values raise ValueError so the MCP layer can return an isError tool result.
+    """
+    raw = args.get("wait_sec")
+    if raw is None:
+        return 25.0
+    try:
+        wait_sec = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("wait_sec must be a number") from exc
+    if math.isnan(wait_sec) or wait_sec < 0:
+        return 0.0
+    return wait_sec
+
+
 def handle_tool(name: str, args: dict) -> Any:
+    """Dispatch one tools/call. Unknown names and bad args raise for isError."""
     if name == "get_voice_profile":
         return voice_core.ensure_profile(ROOT)
     if name == "ensure_voice_corpus":
@@ -185,7 +277,7 @@ def handle_tool(name: str, args: dict) -> Any:
     if name == "start_review":
         return start_review(args["text"], args.get("path") or "<stdin>")
     if name == "get_review":
-        return get_review(str(args["job_id"]), float(args.get("wait_sec") or 25))
+        return get_review(str(args["job_id"]), _wait_sec_from_args(args))
     if name == "review_file":
         return voice_core.review_file(Path(args["path"]), ROOT)
     if name == "review_text":
@@ -196,8 +288,19 @@ def handle_tool(name: str, args: dict) -> Any:
 
 
 def main() -> None:
+    """Serve JSON-RPC over stdin until EOF. Bad frames get an error, then continue."""
     while True:
-        msg = stdio_rpc.read_message()
+        try:
+            msg = stdio_rpc.read_message()
+        except stdio_rpc.FrameError as exc:
+            stdio_rpc.write_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": exc.code, "message": exc.message},
+                }
+            )
+            continue
         if msg is None:
             break
         mid = msg.get("id")
