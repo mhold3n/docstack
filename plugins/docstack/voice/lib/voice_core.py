@@ -1287,6 +1287,11 @@ def mock_review(text: str, profile: dict[str, Any], path: str) -> dict[str, Any]
 
 REVIEW_CHAR_BUDGET_DEFAULT = 60000
 
+# Bump when review_text changes how it post-processes results (severity mapping,
+# id validation, merge order). It is part of the cache key, so a cached verdict
+# never outlives the logic that produced it. Rules and zone have their own versions.
+REVIEW_LOGIC_VERSION = "2"
+
 REVIEW_SYSTEM = (
     "You are a technical-writing reviewer. Authority order: (1) RULES, the "
     "technical-writing rules derived from a forensic linguistic profile of the "
@@ -1396,7 +1401,7 @@ def review_text(
         fhash,
         str(profile.get("corpus_version")),
         cfg,
-        extra=f"{rules.version}:{forensics.FORENSICS_VERSION}",
+        extra=f"{rules.version}:{forensics.FORENSICS_VERSION}:{REVIEW_LOGIC_VERSION}",
     )
     cache_path = root / ".cache" / "review-cache" / f"{key}.json"
     if use_cache and cache_path.is_file():
