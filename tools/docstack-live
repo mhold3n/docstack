@@ -126,15 +126,26 @@ def install_dirs() -> list[Path]:
 LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})")
 LOADED = re.compile(r"Found cached plugin: docstack at (\S+)")
 ENABLED = re.compile(r"Adding enabled plugin: docstack from (\w+)")
+RELOAD_DONE = re.compile(r"Plugins reload completed")
 
 
 def ide_log_state() -> dict:
-    """Latest docstack load events across this Cursor session's plugin logs."""
+    """Latest docstack load events across this Cursor session's plugin logs.
+
+    ``enabled_now`` answers a different question from ``loaded_path``: after the
+    most recent full plugin reload, was docstack in the enabled list? A load event
+    can be older than an uninstall, so the load alone does not prove the plugin is
+    on. Each reload logs one "Adding enabled plugin" line per enabled plugin and
+    then "Plugins reload completed", so the flag is whether a docstack line sits
+    between the previous reload's end and the last reload's end.
+    """
     sessions = sorted(CURSOR_LOGS.glob("*/"), key=lambda p: p.stat().st_mtime, reverse=True)
-    state = {"loaded_path": None, "loaded_at": None, "enabled_sha": None, "log": None}
+    state = {"loaded_path": None, "loaded_at": None, "enabled_sha": None, "log": None,
+             "enabled_now": False, "reload_count": 0}
     if not sessions:
         return state
     for log in sessions[0].glob("window*/exthost/anysphere.cursor-agent-host/Cursor Plugins.*.log"):
+        block_sha = None
         for line in log.read_text(errors="replace").splitlines():
             ts = LOG_TS.match(line)
             if not ts:
@@ -142,7 +153,14 @@ def ide_log_state() -> dict:
             if (m := LOADED.search(line)) and (state["loaded_at"] is None or ts.group(1) >= state["loaded_at"]):
                 state.update(loaded_path=m.group(1), loaded_at=ts.group(1), log=str(log))
             if m := ENABLED.search(line):
-                state["enabled_sha"] = m.group(1)
+                block_sha = m.group(1)
+            if RELOAD_DONE.search(line):
+                # enabled_sha is the commit the backend registered for docstack in
+                # the latest reload, or None when docstack was not in the list.
+                state["enabled_now"] = block_sha is not None
+                state["enabled_sha"] = block_sha
+                state["reload_count"] += 1
+                block_sha = None
     return state
 
 
@@ -187,6 +205,11 @@ def status() -> int:
 
     log = ide_log_state()
     loaded = Path(log["loaded_path"]) if log["loaded_path"] else None
+    rows.append((
+        "docstack enabled after last reload",
+        bool(log["enabled_now"]),
+        f"reloads seen: {log['reload_count']}, enabled sha {str(log['enabled_sha'])[:12]}",
+    ))
     if loaded and loaded.is_dir():
         missing, different, sample = compare_install(loaded, expected)
         ok = missing == 0 and different == 0
@@ -367,14 +390,14 @@ def tui_install(tui: AgentTui, marketplace: str) -> None:
 # refresh
 # --------------------------------------------------------------------------
 
-def ensure_marketplace_at(sha: str) -> tuple[str, bool]:
+def ensure_marketplace_at(sha: str, force_replace: bool = False) -> tuple[str, bool]:
     """Leave exactly one marketplace record, pinned at `sha`. Return (name, replaced).
 
     A record with no pin (added from the IDE panel) tracks the default branch and
     is kept. Any other mismatch is removed and re-added, which pins at main.
     """
     records = marketplace_records()
-    if len(records) == 1 and records[0].get("gitRef") in (sha, None):
+    if not force_replace and len(records) == 1 and records[0].get("gitRef") in (sha, None):
         run([str(AGENT), "plugin", "marketplace", "update", records[0]["name"]])
         return records[0]["name"], False
     for rec in records:
@@ -412,39 +435,83 @@ def ensure_runtime(install: Path) -> None:
     link.symlink_to(voice)
 
 
-def wait_ide_loaded(install: Path, timeout: float) -> bool:
-    """Wait for the IDE log to show this install as the loaded docstack."""
+def wait_ide_disabled(reloads_before: int, timeout: float) -> bool:
+    """Wait for a plugin reload that no longer lists docstack, so an uninstall has landed.
+
+    Installing before the IDE has seen the uninstall races: the late removal
+    disables the fresh install (observed 2026-11-29 12:52).
+    """
     end = time.time() + timeout
     while time.time() < end:
-        if ide_log_state()["loaded_path"] == str(install):
+        st = ide_log_state()
+        if st["reload_count"] > reloads_before and not st["enabled_now"]:
             return True
         time.sleep(3)
     return False
 
 
-def refresh() -> int:
-    """Make Cursor run origin/main docstack, then run status."""
+def wait_ide_loaded(install: Path, timeout: float) -> bool:
+    """Wait for the IDE log to show this install as the loaded docstack."""
+    end = time.time() + timeout
+    while time.time() < end:
+        st = ide_log_state()
+        if st["loaded_path"] == str(install) and st["enabled_now"]:
+            return True
+        time.sleep(3)
+    return False
+
+
+def refresh(force_replace: bool = False) -> int:
+    """Make Cursor run origin/main docstack, then run status.
+
+    ``force_replace`` removes and re-adds the marketplace even when its pin is
+    current. Removing a marketplace drops its plugin from the account's enabled
+    list, and the change makes the IDE reload plugins. Use it when the IDE has
+    stopped reloading and ``status`` shows a stale registered commit.
+    """
     sha, expected = main_tree()
     print(f"refresh: target origin/main {sha[:12]}")
     if claude_docstack():
         run(["claude", "plugin", "uninstall", f"{PLUGIN_NAME}@{PLUGIN_NAME}"], check=False)
     log = ide_log_state()
     loaded = Path(log["loaded_path"]) if log["loaded_path"] else None
-    if loaded and loaded.is_dir() and compare_install(loaded, expected)[:2] == (0, 0):
-        print("refresh: the IDE already runs content equal to origin/main; checking the rest")
+    if (
+        not force_replace
+        and log["enabled_now"]
+        and loaded
+        and loaded.is_dir()
+        and compare_install(loaded, expected)[:2] == (0, 0)
+        and str(loaded) in voice_mcp_paths()
+    ):
+        print("refresh: docstack is enabled, runs content equal to origin/main, and its voice MCP is up")
         ensure_runtime(loaded)
         return status()
-    name, replaced = ensure_marketplace_at(sha)
+    name, replaced = ensure_marketplace_at(sha, force_replace)
     print(f"refresh: marketplace {name} pinned at origin/main (replaced={replaced})")
 
-    current = wait_for_cache(expected, 20 if not replaced else 0)
+    # Skip the install only when the commit the backend registered for docstack has
+    # a cache whose content equals main. A matching cache that is not the registered
+    # commit does nothing: the IDE loads what the backend lists (observed: a record
+    # still at c742acc beside a fresh 5208b99 cache).
+    enabled = bool(log["enabled_now"]) and not replaced
+    registered = next((d for d in install_dirs() if d.name == log["enabled_sha"]), None)
+    current = (
+        registered
+        if enabled and registered and compare_install(registered, expected)[:2] == (0, 0)
+        else None
+    )
     if current is None:
         tui = AgentTui()
         try:
             open_plugins(tui)
-            if not replaced and tui_uninstall(tui):
-                print("refresh: uninstalled the stale docstack")
+            if enabled and tui_uninstall(tui):
+                print("refresh: uninstalled the stale docstack, waiting for the IDE to register it")
                 tui.close()
+                # An uninstall alone does not make the IDE reload. An update does.
+                run([str(AGENT), "plugin", "marketplace", "update", name])
+                if not wait_ide_disabled(log["reload_count"], 90):
+                    print("refresh: the IDE never reported docstack as removed within 90 s")
+                    return status()
                 tui = AgentTui()
                 open_plugins(tui)
             tui_install(tui, name)
@@ -477,10 +544,12 @@ def refresh() -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2 or argv[1] not in ("status", "refresh"):
-        print(__doc__)
-        return 2
-    return status() if argv[1] == "status" else refresh()
+    if argv[1:2] == ["refresh"] and argv[2:] in ([], ["--replace"]):
+        return refresh(force_replace=argv[2:] == ["--replace"])
+    if argv[1:] == ["status"]:
+        return status()
+    print(__doc__)
+    return 2
 
 
 if __name__ == "__main__":
