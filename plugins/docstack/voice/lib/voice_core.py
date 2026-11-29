@@ -879,6 +879,7 @@ def claude_json(
         proc = subprocess.run(
             args,
             capture_output=True,
+            stdin=subprocess.DEVNULL,  # never share the MCP stdio pipe with a child
             text=True,
             timeout=timeout,
             check=False,
@@ -974,6 +975,7 @@ def cursor_json(
             proc = subprocess.run(
                 args,
                 capture_output=True,
+                stdin=subprocess.DEVNULL,  # never share the MCP stdio pipe with a child
                 text=True,
                 timeout=timeout,
                 check=False,

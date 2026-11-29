@@ -77,6 +77,7 @@ def marker_version(mcfg: dict[str, Any]) -> str:
             "import importlib.metadata as m; print(m.version('marker-pdf'))",
         ],
         capture_output=True,
+        stdin=subprocess.DEVNULL,  # never share the MCP stdio pipe with a child
         text=True,
         check=False,
         timeout=60,
@@ -167,6 +168,7 @@ def _run_marker_single(
     proc = subprocess.run(
         argv,
         capture_output=True,
+        stdin=subprocess.DEVNULL,  # never share the MCP stdio pipe with a child
         text=True,
         check=False,
         timeout=timeout,
