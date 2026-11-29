@@ -1,20 +1,23 @@
-"""False-positive and power measurement for forensic zone v4.
+"""False-positive and power measurement for forensic zone resolution table.
 
 Agent note. Hold-out validation builds empirical zones from one reference half
 only, then tests contiguous slices of the other half at fixed word targets.
-Power measurement applies controlled metric distortions at 300 words and
-reports the smallest multiplier k that flags at least 80% of draws (k80).
+Power measurement applies controlled metric distortions and reports the smallest
+multiplier k that flags at least 80% of draws (k80). The ``--write`` mode emits
+``voice/lib/zone_resolution.json`` consumed by forensics v5 at check time.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import random
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
-
-import sys
 
 LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
@@ -23,10 +26,40 @@ import forensics  # noqa: E402
 
 _WORD = re.compile(r"[A-Za-z0-9]+")
 
+RESOLUTION_BUCKETS: tuple[int, ...] = (150, 300, 600)
+DEFAULT_FP_DRAWS = 400
+DEFAULT_POWER_DRAWS = 200
+DEFAULT_SEED = 0
+FP_FLAGGABLE_MAX = 0.03
+K80_FLAGGABLE_MAX = 3.0
+
+ZONE_RESOLUTION_PATH = LIB / "zone_resolution.json"
+
+# Metrics whose resolution is measured; G1 zero-bound person/question are excluded.
+STATISTICAL_METRIC_IDS: tuple[str, ...] = tuple(
+    m.id
+    for m in forensics.METRICS
+    if m.id not in forensics.G1_ALWAYS_FLAGGABLE
+) + ("sentence_length_dispersion", "deictic_rate")
+
 
 def load_references(root: Path) -> dict[str, str]:
     active = root / "references" / "active"
     return {p.name: p.read_text(encoding="utf-8") for p in sorted(active.glob("*.md"))}
+
+
+def reference_corpus_sha256(refs: dict[str, str]) -> str:
+    """SHA-256 of sorted reference bodies (filename then text, newline-separated)."""
+    payload = "\n".join(f"{name}\0{refs[name]}" for name in sorted(refs)).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def regenerate_command() -> str:
+    """Shell command other agents should print when resolution data is stale."""
+    return (
+        "cd plugins/docstack && CURSOR_VOICE_ROOT=${CURSOR_VOICE_ROOT:-/tmp/swarm-d-zone-root} "
+        "/Users/maxholden/.cursor/voice/.venv/bin/python -m voice.tests.fp_measurement --write"
+    )
 
 
 def _sentences_from_refs(refs: dict[str, str]) -> list[tuple[str, int, str]]:
@@ -119,18 +152,21 @@ def holdout_fp_rates(
     draws: int = 200,
     seed: int = 0,
     legacy: bool = False,
-    word_targets: tuple[int, ...] = (150, 300, 600),
+    power_measure: bool = False,
+    word_targets: tuple[int, ...] = RESOLUTION_BUCKETS,
 ) -> dict[str, Any]:
     """Alternating-section holdout: zone from train half, slices from test half."""
     rng = random.Random(seed)
     per_metric: dict[str, int] = defaultdict(int)
     any_flags = 0
     total = 0
-    per_metric_totals: dict[str, int] = defaultdict(int)
+    per_bucket_metric: dict[int, dict[str, int]] = {
+        b: defaultdict(int) for b in word_targets
+    }
+    per_bucket_total: dict[int, int] = {b: 0 for b in word_targets}
     for name, body in refs.items():
         fit, test = _section_halves(body)
         for reverse in (False, True):
-            # Fit half on held-out ref plus full partner ref (v4 resolution limit with n=2).
             train = _refs_with_half(
                 refs, name, use_test_half=True if reverse else False
             )
@@ -139,28 +175,39 @@ def holdout_fp_rates(
                 per_draw = max(1, draws // (len(refs) * len(word_targets) * 2))
                 for _ in range(per_draw):
                     total += 1
+                    per_bucket_total[wt] += 1
                     text = contiguous_slice_words({name: hold_body}, wt, rng)
                     if len(_WORD.findall(text)) < forensics.MIN_PASSAGE_WORDS:
                         continue
                     if legacy:
                         r = forensics.check_passage_legacy(text, train)
+                    elif power_measure:
+                        r = forensics.check_passage_for_power(text, train)
                     else:
                         r = forensics.check_passage(text, train, root=None)
                     flagged_metrics = {v["metric"] for v in r["violations"]}
                     for mid in flagged_metrics:
                         per_metric[mid] += 1
-                        per_metric_totals[mid] += 1
+                        per_bucket_metric[wt][mid] += 1
                     if r["violations"]:
                         any_flags += 1
     per_metric_rates = {
         mid: per_metric[mid] / max(total, 1) for mid in per_metric
     }
+    per_bucket_rates: dict[str, dict[str, float]] = {}
+    for b in word_targets:
+        denom = max(per_bucket_total[b], 1)
+        per_bucket_rates[str(b)] = {
+            mid: per_bucket_metric[b][mid] / denom for mid in per_bucket_metric[b]
+        }
     return {
         "any_fp_rate": any_flags / max(total, 1),
         "any_flags": any_flags,
         "draws": total,
         "per_metric": dict(per_metric),
         "per_metric_rates": per_metric_rates,
+        "per_bucket_fp_rates": per_bucket_rates,
+        "per_bucket_draws": per_bucket_total,
     }
 
 
@@ -187,6 +234,15 @@ def _distort_passage(text: str, metric_id: str, k: float, rng: random.Random) ->
     if metric_id == "demonstrative_per_1k":
         insert = " This value and that table show the same effect."
         return text + insert * max(1, int(k))
+    if metric_id == "fragment_share":
+        frag = "Value holds. " * max(1, int(k * 2))
+        return frag + text
+    if metric_id == "deictic_rate":
+        insert = " This here and those there show the same place."
+        return text + insert * max(1, int(k))
+    if metric_id == "sentence_length_dispersion":
+        uniform = " ".join(["Word"] * 20) + ". "
+        return uniform * max(3, int(k * 5)) + text
     return text
 
 
@@ -194,38 +250,123 @@ def power_k80_table(
     refs: dict[str, str],
     *,
     bucket: int = 300,
-    draws: int = 50,
+    draws: int = DEFAULT_POWER_DRAWS,
     seed: int = 0,
+    metric_ids: tuple[str, ...] = STATISTICAL_METRIC_IDS,
 ) -> dict[str, Any]:
-    """Smallest distortion multiplier k with >=80% flag rate per metric."""
-    rng = random.Random(seed)
+    """Smallest distortion multiplier k with >=80% flag rate per metric at bucket."""
+    rng = random.Random(seed + bucket)
     k_grid = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
     rows: dict[str, float | None] = {}
-    for m in forensics.METRICS:
-        if m.one_sided:
-            continue
+    attempts = 0
+    for metric_id in metric_ids:
         k80: float | None = None
         for k in k_grid:
             flags = 0
+            tries = 0
             for _ in range(draws):
                 text = contiguous_slice_words(refs, bucket, rng)
                 if len(_WORD.findall(text)) < forensics.MIN_PASSAGE_WORDS:
                     continue
-                bad = _distort_passage(text, m.id, k, rng)
-                r = forensics.check_passage(bad, refs)
-                if any(v["metric"] == m.id for v in r["violations"]):
+                tries += 1
+                bad = _distort_passage(text, metric_id, k, rng)
+                r = forensics.check_passage_for_power(bad, refs)
+                if any(v["metric"] == metric_id for v in r["violations"]):
                     flags += 1
-            if flags / draws >= 0.80:
+            attempts = max(attempts, tries)
+            if tries > 0 and flags / tries >= 0.80:
                 k80 = k
                 break
-        rows[m.id] = k80
-    return {"bucket": bucket, "k80": rows, "draws": draws}
+        rows[metric_id] = k80
+    return {"bucket": bucket, "k80": rows, "draws": attempts or draws}
+
+
+def build_resolution_table(
+    refs: dict[str, str],
+    *,
+    fp_draws: int = DEFAULT_FP_DRAWS,
+    power_draws: int = DEFAULT_POWER_DRAWS,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Assemble the full zone_resolution document for the given reference corpus."""
+    corpus_hash = reference_corpus_sha256(refs)
+    holdout = holdout_fp_rates(
+        refs, draws=fp_draws, seed=seed, legacy=False, power_measure=True
+    )
+    power_by_bucket = {
+        bucket: power_k80_table(
+            refs, bucket=bucket, draws=power_draws, seed=seed
+        )
+        for bucket in RESOLUTION_BUCKETS
+    }
+    metrics_out: dict[str, dict[str, Any]] = {}
+    for metric_id in STATISTICAL_METRIC_IDS:
+        per_bucket: dict[str, Any] = {}
+        for bucket in RESOLUTION_BUCKETS:
+            fp_rates = holdout["per_bucket_fp_rates"].get(str(bucket), {})
+            fp_rate = fp_rates.get(metric_id, 0.0)
+            power = power_by_bucket[bucket]
+            k80 = power["k80"].get(metric_id)
+            flaggable = (
+                fp_rate <= FP_FLAGGABLE_MAX
+                and k80 is not None
+                and k80 <= K80_FLAGGABLE_MAX
+            )
+            per_bucket[str(bucket)] = {
+                "holdout_fp_rate": round(fp_rate, 6),
+                "k80": k80,
+                "draws_fp": holdout["per_bucket_draws"].get(bucket, 0),
+                "draws_power": power["draws"],
+                "flaggable": flaggable,
+            }
+        metrics_out[metric_id] = per_bucket
+    return {
+        "_doc": (
+            "Measured forensic metric resolution for two reference reports. "
+            "A metric is flaggable at a word-length bucket only when hold-out "
+            f"false-positive rate <= {FP_FLAGGABLE_MAX:.0%} and k80 <= {K80_FLAGGABLE_MAX}. "
+            "Regenerate when reference files change."
+        ),
+        "forensics_resolution_version": 1,
+        "seed": seed,
+        "reference_corpus_sha256": corpus_hash,
+        "regenerate_command": regenerate_command(),
+        "buckets": list(RESOLUTION_BUCKETS),
+        "thresholds": {"holdout_fp_max": FP_FLAGGABLE_MAX, "k80_max": K80_FLAGGABLE_MAX},
+        "metrics": metrics_out,
+    }
+
+
+def write_resolution_table(
+    refs: dict[str, str],
+    path: Path = ZONE_RESOLUTION_PATH,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Compute and write zone_resolution.json; returns the document."""
+    doc = build_resolution_table(refs, **kwargs)
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return doc
+
+
+def main(argv: list[str] | None = None) -> int:
+  parser = argparse.ArgumentParser(description="Forensic zone FP/power measurement")
+  parser.add_argument("--write", action="store_true", help="Write voice/lib/zone_resolution.json")
+  parser.add_argument("--draws-fp", type=int, default=DEFAULT_FP_DRAWS)
+  parser.add_argument("--draws-power", type=int, default=DEFAULT_POWER_DRAWS)
+  parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+  args = parser.parse_args(argv)
+  root = Path(__import__("os").environ.get("CURSOR_VOICE_ROOT", "/tmp/swarm-d-zone-root"))
+  refs = load_references(root)
+  if args.write:
+      doc = write_resolution_table(refs, fp_draws=args.draws_fp, power_draws=args.draws_power, seed=args.seed)
+      print(f"wrote {ZONE_RESOLUTION_PATH} corpus={doc['reference_corpus_sha256'][:16]}…")
+      return 0
+  print("defect_a", defect_a_rates(refs))
+  print("holdout_before", holdout_fp_rates(refs, legacy=True, draws=400))
+  print("holdout_after", holdout_fp_rates(refs, legacy=False, draws=400))
+  print("power_k80", power_k80_table(refs, draws=args.draws_power))
+  return 0
 
 
 if __name__ == "__main__":
-    root = Path(__import__("os").environ.get("CURSOR_VOICE_ROOT", "/tmp/swarm-d-zone-root"))
-    refs = load_references(root)
-    print("defect_a", defect_a_rates(refs))
-    print("holdout_before", holdout_fp_rates(refs, legacy=True, draws=400))
-    print("holdout_after", holdout_fp_rates(refs, legacy=False, draws=400))
-    print("power_k80", power_k80_table(refs, draws=40))
+  raise SystemExit(main())

@@ -133,14 +133,18 @@ class ZoneTest(unittest.TestCase):
         result = forensics.check_passage(short, REFS)
         self.assertNotIn("R4", [v["rule_id"] for v in result["violations"]])
 
-    def test_long_text_with_no_hedge_or_restriction_is_flagged_low(self) -> None:
+    def test_long_text_without_stale_resolution_does_not_fake_r4_r6(self) -> None:
+        """Synthetic refs lack a matching resolution table; v5 must not invent statistical flags."""
         flat = " ".join(
             "The pipe carries water at a constant temperature through the loop." for _ in range(80)
         )
         result = forensics.check_passage(flat, REFS)
+        self.assertIn(result["resolution"], ("stale", "missing"))
         rules = {v["rule_id"] for v in result["violations"]}
-        self.assertIn("R4", rules)
-        self.assertIn("R6", rules)
+        self.assertNotIn("R4", rules)
+        self.assertNotIn("R6", rules)
+        hedge_row = next(m for m in result["metrics"] if m["metric"] == "hedge_per_1k")
+        self.assertEqual(hedge_row["status"], "resolution_unmeasured")
 
 
 class ReviewTest(unittest.TestCase):

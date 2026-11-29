@@ -4,21 +4,24 @@ Agent note (intent). The voice MCP enforces the technical-writing rules
 (R1 to R18, G1 to G5) from the forensic linguistic profile. This module measures
 what can be scored without a model. It never calls a model.
 
-Zone v4 compares a passage to scale-matched empirical ranges. For bucket length n
-(words), bounds are the lowest and highest metric values observed in reference
-sliding windows of about n words (sentence-aligned, one-sentence step). Overlapping
-windows are dependent; effective sample size is roughly total_reference_words / n.
+Zone v5 compares a passage to scale-matched empirical ranges from two reference
+reports only. With two references, overlapping sliding windows are strongly
+dependent; effective independent window count is small. v5 therefore flags only
+statistical metrics whose hold-out false-positive rate and distortion power (k80)
+were measured as sufficient at the passage length bucket. Weaker metrics appear as
+``weak_resolution`` or ``resolution_unmeasured`` notes in ``metrics`` and never in
+``violations``. Nothing here is evidence of authorship or identity.
 
 Passages shorter than MIN_PASSAGE_WORDS get status insufficient_reference_length.
-Passages longer than the largest bucket are split into consecutive chunks; a metric
-flags when the fraction of chunks outside the empirical range is improbable under
-a binomial with p = the held-out window exceedance rate for that metric (no bound
-widening). One-sided zero-upper metrics still flag any occurrence in prose (quotes
-and fenced code excluded via prose extraction). Sentence-length uniformity (R3)
-flags only when passage CV is below the lowest window CV at that scale.
+Passages longer than the largest bucket are split into consecutive chunks; a
+flaggable metric flags when the fraction of chunks outside the empirical range is
+improbable under a binomial with p = the held-out window exceedance rate (no bound
+widening). G1 zero-bound metrics (first/second person, question marks) are not
+statistical and always flag on any occurrence. Sentence-length uniformity (R3) uses
+the same resolution gate as rate/share metrics when measured.
 
-Orthographic_deviation keeps the Poisson zero-tail from variation.py; it is
-descriptive of ledger coverage, not part of the empirical range family.
+Resolution data lives in ``zone_resolution.json`` beside this module; regenerate via
+the command stored in that file when references change.
 
 Public API: ``measure(text)``, ``derive_zone(reference_texts)``,
 ``check_passage(text, reference_texts, path, root=None)``.
@@ -26,11 +29,14 @@ Public API: ``measure(text)``, ``derive_zone(reference_texts)``,
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 import statistics
 from dataclasses import dataclass
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Literal
 
 from variation import (  # noqa: E402 — sibling import under voice/lib on sys.path
     colloquial_evaluation_count,
@@ -39,10 +45,18 @@ from variation import (  # noqa: E402 — sibling import under voice/lib on sys.
     variant_rate,
 )
 
-FORENSICS_VERSION = "4"
+FORENSICS_VERSION = "5"
 
 # Reference comparison length buckets (words); nearest bucket is chosen per passage.
 WINDOW_BUCKETS: tuple[int, ...] = (150, 300, 450, 600, 750)
+RESOLUTION_BUCKETS: tuple[int, ...] = (150, 300, 600)
+ZONE_RESOLUTION_PATH = Path(__file__).with_name("zone_resolution.json")
+
+# G1 metrics with zero reference upper bound; never gated by resolution table.
+G1_ALWAYS_FLAGGABLE: frozenset[str] = frozenset(
+    {"first_second_person_per_1k", "question_marks_per_1k"}
+)
+
 MIN_PASSAGE_WORDS = 100
 MAX_PASSAGE_SINGLE_CHUNK = max(WINDOW_BUCKETS)
 
@@ -225,8 +239,95 @@ METRICS: tuple[Metric, ...] = (
     ),
 )
 
+STATISTICAL_METRIC_IDS: frozenset[str] = frozenset(
+    m.id for m in METRICS if m.id not in G1_ALWAYS_FLAGGABLE
+) | frozenset({"sentence_length_dispersion", "deictic_rate"})
+
 # Orthographic tail still uses Holm-style alpha share among descriptive tails.
 HOLM_COUNT = 1
+
+
+def reference_corpus_sha256(reference_texts: dict[str, str]) -> str:
+    """SHA-256 of sorted reference bodies (filename then text, newline-separated)."""
+    payload = "\n".join(
+        f"{name}\0{reference_texts[name]}" for name in sorted(reference_texts)
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _resolution_bucket(word_count: int) -> int:
+    """Nearest resolution bucket for flaggability lookup (150, 300, 600)."""
+    return min(RESOLUTION_BUCKETS, key=lambda b: abs(b - word_count))
+
+
+@dataclass(frozen=True)
+class ResolutionState:
+    """Loaded resolution table and whether it matches the active references."""
+
+    status: Literal["ok", "stale", "missing"]
+    table: dict[str, Any] | None
+    regenerate_command: str
+    corpus_hash: str
+    flaggable_by_bucket: dict[int, frozenset[str]]
+
+
+def _default_regenerate_command() -> str:
+    return (
+        "cd plugins/docstack && CURSOR_VOICE_ROOT=${CURSOR_VOICE_ROOT:-/tmp/swarm-d-zone-root} "
+        "/Users/maxholden/.cursor/voice/.venv/bin/python -m voice.tests.fp_measurement --write"
+    )
+
+
+def load_resolution_state(reference_texts: dict[str, str]) -> ResolutionState:
+    """Read zone_resolution.json and verify corpus hash against reference_texts."""
+    corpus_hash = reference_corpus_sha256(reference_texts)
+    regen = _default_regenerate_command()
+    if not ZONE_RESOLUTION_PATH.is_file():
+        return ResolutionState("missing", None, regen, corpus_hash, {})
+    try:
+        table = json.loads(ZONE_RESOLUTION_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return ResolutionState("missing", None, regen, corpus_hash, {})
+    regen = str(table.get("regenerate_command", regen))
+    if table.get("reference_corpus_sha256") != corpus_hash:
+        return ResolutionState("stale", table, regen, corpus_hash, {})
+    flaggable: dict[int, frozenset[str]] = {}
+    metrics = table.get("metrics", {})
+    for bucket in RESOLUTION_BUCKETS:
+        live: set[str] = set(G1_ALWAYS_FLAGGABLE)
+        for mid in STATISTICAL_METRIC_IDS:
+            row = metrics.get(mid, {}).get(str(bucket), {})
+            if row.get("flaggable"):
+                live.add(mid)
+        flaggable[bucket] = frozenset(live)
+    return ResolutionState("ok", table, regen, corpus_hash, flaggable)
+
+
+def _metric_resolution_row(
+    resolution: ResolutionState, metric_id: str, bucket: int
+) -> dict[str, Any] | None:
+    if resolution.table is None:
+        return None
+    return resolution.table.get("metrics", {}).get(metric_id, {}).get(str(bucket))
+
+
+def _metric_may_flag(
+    metric_id: str,
+    resolution: ResolutionState,
+    res_bucket: int,
+    *,
+    power_measure: bool,
+) -> bool:
+    """Whether a statistical metric may enter violations (power mode bypasses gating)."""
+    if metric_id in G1_ALWAYS_FLAGGABLE:
+        return True
+    if metric_id not in STATISTICAL_METRIC_IDS:
+        return True
+    if power_measure:
+        return True
+    if resolution.status != "ok":
+        return False
+    return metric_id in resolution.flaggable_by_bucket.get(res_bucket, frozenset())
 
 
 def poisson_sf(k: int, lam: float) -> float:
@@ -694,18 +795,71 @@ def _variant_count_in_passage(text: str, variants: list[dict[str, str]]) -> int:
     return total
 
 
+def check_passage_for_power(
+    text: str,
+    reference_texts: dict[str, str],
+    path: str = "<stdin>",
+    root: str | None = None,
+) -> dict[str, Any]:
+    """Passage check without resolution gating (for measuring FP and k80 only)."""
+    return _check_passage_impl(
+        text, reference_texts, path, root, power_measure=True
+    )
+
+
 def check_passage(
     text: str,
     reference_texts: dict[str, str],
     path: str = "<stdin>",
     root: str | None = None,
 ) -> dict[str, Any]:
+    return _check_passage_impl(
+        text, reference_texts, path, root, power_measure=False
+    )
+
+
+def _resolution_note_fields(
+    resolution: ResolutionState,
+    metric_id: str,
+    res_bucket: int,
+) -> dict[str, Any]:
+    """Resolution metadata attached to each zone.metrics row."""
+    if metric_id in G1_ALWAYS_FLAGGABLE:
+        return {"resolution": "flaggable"}
+    row = _metric_resolution_row(resolution, metric_id, res_bucket)
+    if resolution.status != "ok":
+        return {"resolution": "unmeasured"}
+    if row and row.get("flaggable"):
+        return {
+            "resolution": "flaggable",
+            "measured_holdout_fp": row.get("holdout_fp_rate"),
+            "measured_k80": row.get("k80"),
+        }
+    return {
+        "resolution": "weak",
+        "measured_holdout_fp": row.get("holdout_fp_rate") if row else None,
+        "measured_k80": row.get("k80") if row else None,
+        "note": (
+            "Hold-out false-positive rate or k80 exceeds resolution thresholds; not flagged."
+        ),
+    }
+
+
+def _check_passage_impl(
+    text: str,
+    reference_texts: dict[str, str],
+    path: str,
+    root: str | None,
+    *,
+    power_measure: bool,
+) -> dict[str, Any]:
     got = measure(text)
     words = got["words"]
     bucket = _nearest_bucket(words)
+    res_bucket = _resolution_bucket(words)
+    resolution = load_resolution_state(reference_texts)
     derived = build_bucket_zone(reference_texts, bucket)
     zone = derived["metrics"]
-    weak_metrics: set[str] = derived["weak_metrics"]
     total_lines = max(1, len(text.splitlines()))
     colloquial = colloquial_evaluation_count(text)
 
@@ -737,8 +891,41 @@ def check_passage(
                 }
             )
             continue
-        if m.id in weak_metrics:
+        if (
+            not power_measure
+            and m.id in STATISTICAL_METRIC_IDS
+            and resolution.status != "ok"
+        ):
             meas = got["metrics"][m.id]
+            row = {
+                "metric": m.id,
+                "rule": m.rule,
+                "unit": m.unit,
+                "passage": meas["value"],
+                "count": meas["count"],
+                "zone": [z["low"], z["high"]],
+                "per_reference": z["per_reference"],
+                "p_value": None,
+                "status": "resolution_unmeasured",
+                "bucket": bucket,
+                "effective_window_n": z["effective_n"],
+                "exceedance_p": z["exceedance_p"],
+                **_resolution_note_fields(resolution, m.id, res_bucket),
+            }
+            table.append(row)
+            continue
+
+        if (
+            not power_measure
+            and m.id in STATISTICAL_METRIC_IDS
+            and not _metric_may_flag(m.id, resolution, res_bucket, power_measure=False)
+        ):
+            meas = got["metrics"][m.id]
+            outside = (
+                meas["value"] > z["high"]
+                or (meas["value"] < z["low"] and not m.one_sided)
+                or (z["high"] == 0.0 and m.one_sided and meas["count"] > 0)
+            )
             table.append(
                 {
                     "metric": m.id,
@@ -749,14 +936,11 @@ def check_passage(
                     "zone": [z["low"], z["high"]],
                     "per_reference": z["per_reference"],
                     "p_value": None,
-                    "status": "weak_resolution",
-                    "note": (
-                        f"Empirical span exceeds 3× window median ({_fmt(z['median'])}); "
-                        "instrument resolution is weak — not flagged."
-                    ),
+                    "status": "weak_resolution" if outside else "in_zone",
                     "bucket": bucket,
                     "effective_window_n": z["effective_n"],
                     "exceedance_p": z["exceedance_p"],
+                    **_resolution_note_fields(resolution, m.id, res_bucket),
                 }
             )
             continue
@@ -801,9 +985,12 @@ def check_passage(
                     "iqr_outside": iqr_dist if status == "outside_observed_range" else None,
                     "nearest_zone_value": nearest,
                     "effective_window_n": z["effective_n"],
+                    **_resolution_note_fields(resolution, m.id, res_bucket),
                 }
             )
-            if status == "outside_observed_range":
+            if status == "outside_observed_range" and _metric_may_flag(
+                m.id, resolution, res_bucket, power_measure=power_measure
+            ):
                 direction = m.above if side == "above" or agg_val > z["high"] else m.below
                 violations.append(
                     _violation_dict(
@@ -842,9 +1029,12 @@ def check_passage(
                 "exceedance_p": z["exceedance_p"],
                 "iqr_outside": iqr_dist if status == "outside_observed_range" else None,
                 "nearest_zone_value": nearest if status == "outside_observed_range" else None,
+                **_resolution_note_fields(resolution, m.id, res_bucket),
             }
         )
-        if status == "outside_observed_range":
+        if status == "outside_observed_range" and _metric_may_flag(
+            m.id, resolution, res_bucket, power_measure=power_measure
+        ):
             direction = m.above if value > z["high"] else m.below
             violations.append(
                 _violation_dict(
@@ -860,12 +1050,15 @@ def check_passage(
     cv_high = vz["sentence_length_cv_high"]
     cv_status = "note"
     cv_p = None
+    cv_res = _resolution_note_fields(resolution, "sentence_length_dispersion", res_bucket)
     if (
         not too_short
         and cv < cv_low
         and cv_low > 0
         and len(extra["lengths"]) >= 3
-        and "sentence_length_dispersion" not in weak_metrics
+        and _metric_may_flag(
+            "sentence_length_dispersion", resolution, res_bucket, power_measure=power_measure
+        )
     ):
         cv_status = "outside_observed_range"
         cv_p = derived["exceedance"].get("short_sentence_share", 0.03)
@@ -889,6 +1082,22 @@ def check_passage(
                 "suggested_fix": "Vary sentence length; use short statements after long ones.",
             }
         )
+    if (
+        not power_measure
+        and resolution.status != "ok"
+        and not too_short
+    ):
+        cv_status = "resolution_unmeasured"
+    elif (
+        not power_measure
+        and cv_status == "outside_observed_range"
+        and not _metric_may_flag(
+            "sentence_length_dispersion", resolution, res_bucket, power_measure=False
+        )
+    ):
+        cv_status = "weak_resolution"
+    elif cv_status == "outside_observed_range" and cv_p is None:
+        cv_status = "weak_resolution"
     table.append(
         {
             "metric": "sentence_length_dispersion",
@@ -902,6 +1111,7 @@ def check_passage(
             "status": cv_status,
             "note": "Flag only when CV is below the lowest reference window CV at this length.",
             "bucket": bucket,
+            **cv_res,
         }
     )
 
@@ -910,10 +1120,13 @@ def check_passage(
     d_low, d_high = vz["deictic_low"], vz["deictic_high"]
     deictic_status = "in_zone"
     deictic_p = None
+    d_res = _resolution_note_fields(resolution, "deictic_rate", res_bucket)
     if not too_short and (deictic > d_high or deictic < d_low):
         deictic_status = "outside_observed_range"
         deictic_p = derived["exceedance"].get("demonstrative_per_1k", 0.03)
-        if deictic > d_high:
+        if deictic > d_high and _metric_may_flag(
+            "deictic_rate", resolution, res_bucket, power_measure=power_measure
+        ):
             violations.append(
                 {
                     "tool": "voice",
@@ -936,6 +1149,18 @@ def check_passage(
                     "suggested_fix": "Name the antecedent instead of pointing.",
                 }
             )
+    if (
+        not power_measure
+        and resolution.status != "ok"
+        and not too_short
+    ):
+        deictic_status = "resolution_unmeasured"
+    elif (
+        not power_measure
+        and deictic_status == "outside_observed_range"
+        and not _metric_may_flag("deictic_rate", resolution, res_bucket, power_measure=False)
+    ):
+        deictic_status = "weak_resolution"
     table.append(
         {
             "metric": "deictic_rate",
@@ -948,6 +1173,7 @@ def check_passage(
             "p_value": deictic_p,
             "status": deictic_status,
             "bucket": bucket,
+            **d_res,
         }
     )
 
@@ -1042,6 +1268,19 @@ def check_passage(
             }
         )
 
+    if power_measure:
+        live_flaggable = sorted(STATISTICAL_METRIC_IDS | G1_ALWAYS_FLAGGABLE)
+        res_status = "power_measure"
+        regen_cmd = None
+    elif resolution.status == "ok":
+        live_flaggable = sorted(resolution.flaggable_by_bucket.get(res_bucket, frozenset()))
+        res_status = "ok"
+        regen_cmd = None
+    else:
+        live_flaggable = sorted(G1_ALWAYS_FLAGGABLE)
+        res_status = resolution.status
+        regen_cmd = resolution.regenerate_command
+
     out: dict[str, Any] = {
         "forensics_version": FORENSICS_VERSION,
         "alpha": ALPHA,
@@ -1052,12 +1291,18 @@ def check_passage(
         "genre_note": GENRE_NOTE,
         "window_counts": derived["window_counts"],
         "bucket": bucket,
+        "resolution_bucket": res_bucket,
         "effective_window_n": derived["effective_n"],
         "holdout_exceedance": derived["exceedance"],
         "metrics": table,
         "violations": violations,
         "ledger_variants": ledger.get("status", "unavailable"),
+        "flaggable_metrics": live_flaggable,
+        "resolution": res_status,
+        "reference_corpus_sha256": resolution.corpus_hash,
     }
+    if regen_cmd:
+        out["regenerate_resolution_command"] = regen_cmd
     if too_short:
         out["status"] = "insufficient_reference_length"
     return out
