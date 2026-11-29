@@ -124,6 +124,26 @@ TOOLS = [
             "required": ["text"],
         },
     },
+    {
+        "name": "seed_variants",
+        "description": (
+            "Opt-in only. Replace a budgeted number of standard spellings with the "
+            "writer's recorded variants from the provenance ledger tables and return "
+            "variation_log. Pass opt_in true only for a deliverable the user marked "
+            "for voice-matched variation. Returns the text unchanged with "
+            "ledger_variants unavailable when no table exists. Budget is zero for "
+            "short text. Revert with the log."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "path": {"type": "string"},
+                "opt_in": {"type": "boolean"},
+            },
+            "required": ["text", "opt_in"],
+        },
+    },
 ]
 
 
@@ -270,6 +290,13 @@ def handle_tool(name: str, args: dict) -> Any:
     if name == "ensure_voice_corpus":
         p = voice_core.ensure_profile(ROOT)
         return {"corpus_version": p.get("corpus_version"), "empty": p.get("empty")}
+    if name == "seed_variants":
+        return voice_core.seed_variants(
+            args["text"],
+            path=args.get("path") or "<stdin>",
+            opt_in=args["opt_in"],
+            root=ROOT,
+        )
     if name == "check_zone":
         return voice_core.check_zone(
             args["text"], path=args.get("path") or "<stdin>", root=ROOT

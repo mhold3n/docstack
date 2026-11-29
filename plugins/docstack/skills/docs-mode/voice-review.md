@@ -16,7 +16,7 @@ Agent note: this is the single definition of how docstack prose meets the voice 
 
 **When it runs.** **VOICE_REVIEW_TRIGGER:** The trigger is the skill, not the channel. When prose is governed by technical-writing (reports, method justifications, analysis write-ups, RFCs and READMEs, doc pages, or PR descriptions that carry an argument, and a drafted passage a user asks for even if returned in chat) the voice review runs. Ordinary conversational replies, status messages, commit messages, API reference, and UI strings do not invoke technical-writing and get no review. **RFC_SCOPE_TIER:** RFCs that carry an argument belong in the middle scope tier (R1 through R9 and G1 through G5). Each review is one model call through the Cursor agent CLI and takes minutes, so ungoverned chat would stall if every reply were reviewed. Before drafting governed prose, apply [Variation levers (before drafting)](../technical-writing/SKILL.md#variation-levers-before-drafting).
 
-**MCP tools exposed by `plugin-docstack-voice`:** `get_voice_profile`, `ensure_voice_corpus`, `check_zone`, `start_review`, `get_review`, `review_file`, `review_text`.
+**MCP tools exposed by `plugin-docstack-voice`:** `get_voice_profile`, `ensure_voice_corpus`, `check_zone`, `start_review`, `get_review`, `review_file`, `review_text`, `seed_variants`. Only `seed_variants` changes text, and only when the deliverable opted in.
 
 **`get_review` statuses (today).**
 - `running` — the background job has not finished; call `get_review` again with the same `job_id` (the response includes `elapsed_sec`).

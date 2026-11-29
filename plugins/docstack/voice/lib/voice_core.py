@@ -25,6 +25,7 @@ from typing import Any
 import forensics
 import skill_rules
 import tracing
+import variation
 
 # Agent note: Boundary Discipline — Marker convert/doctor paths import
 # marker_runtime lazily so MCP review tools start without vendor/marker.
@@ -1700,6 +1701,64 @@ def check_zone(
         return forensics.check_passage(text, refs, path, root=str(root))
     except ValueError as exc:
         return {"violations": [], "error": str(exc)}
+
+
+def seed_variants(
+    text: str,
+    *,
+    path: str = "<stdin>",
+    opt_in: Any,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """Seed recorded orthographic variants into a deliverable, if it opted in.
+
+    Agent note. Only an explicit boolean ``True`` for ``opt_in`` seeds anything,
+    so a stringly-typed or missing flag cannot turn seeding on. Variants come only
+    from the ``## Recorded orthographic variants`` tables in the provenance ledgers.
+    With no table the text comes back unchanged and ``ledger_variants`` says
+    ``unavailable``. The budget is the measured variant rate times the word count,
+    rounded, so short text gets zero. ``applied`` can be below ``budget`` when the
+    text has too few standard forms. Every change is in ``variation_log`` and
+    ``variation.revert_seeds`` restores the input exactly.
+    """
+    root = root or VOICE_ROOT
+    if opt_in is not True:
+        return {
+            "error": "seeding is opt-in; pass opt_in true for this deliverable",
+            "text": text,
+            "variation_log": [],
+        }
+    if len(text) > REVIEW_CHAR_BUDGET_DEFAULT:
+        return {
+            "error": (
+                f"text is {len(text)} characters, over {REVIEW_CHAR_BUDGET_DEFAULT}. "
+                "Seed it in sections. It was not truncated."
+            ),
+            "text": text,
+            "variation_log": [],
+        }
+    ledger = variation.load_ledger_variants(root)
+    if ledger["status"] != "ok":
+        return {
+            "text": text,
+            "variation_log": [],
+            "ledger_variants": ledger["status"],
+            "reason": ledger.get("reason"),
+        }
+    rate = variation.variant_rate(root)
+    words = len(re.findall(r"[A-Za-z0-9]+", text))
+    budget = variation.seed_budget(words, float(rate["rate_per_1k"]))
+    key = f"{path}\0{hashlib.sha256(text.encode()).hexdigest()}"
+    seeded, log = variation.choose_seeds(text, ledger["variants"], budget, key)
+    return {
+        "text": seeded,
+        "variation_log": log,
+        "ledger_variants": "ok",
+        "words": words,
+        "rate_per_1k": rate["rate_per_1k"],
+        "budget": budget,
+        "applied": len(log),
+    }
 
 
 def review_file(path: Path, root: Path | None = None) -> dict[str, Any]:
