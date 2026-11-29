@@ -984,6 +984,33 @@ def cursor_json(
             return data
 
 
+def _live_json(
+    provider: str,
+    prompt: str,
+    cfg: dict[str, Any],
+    system: str,
+    *,
+    generation_name: str,
+) -> dict[str, Any]:
+    """Dispatch a live profile or review call.
+
+    ``cursor`` uses the Cursor agent CLI (same argv as picklist).
+    ``claude`` stays for the fail-closed acceptance test only.
+    Any other name raises. It must not be sent to Claude.
+    """
+    if provider == "cursor":
+        return cursor_json(
+            prompt, cfg, system, agent_name=generation_name
+        )
+    if provider == "claude":
+        return claude_json(
+            prompt, cfg, system, generation_name=generation_name
+        )
+    raise RuntimeError(
+        f"provider {provider!r} is not implemented. Use mock, cursor, or claude."
+    )
+
+
 def synthesize_profile(manifest: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     if manifest.get("empty"):
         return {
@@ -1002,7 +1029,8 @@ def synthesize_profile(manifest: dict[str, Any], cfg: dict[str, Any]) -> dict[st
     provider = str(cfg.get("provider") or "mock")
     if provider == "mock":
         return mock_synthesize(manifest, cfg)
-    # Live Claude synthesis with untrusted fencing
+    # cursor and claude share the fenced prompt. Dispatch is below.
+    # Unknown values must not fall through to Claude.
     texts = manifest.get("texts") or {}
     bundles = []
     for meta in manifest.get("files") or []:
@@ -1045,20 +1073,22 @@ def synthesize_profile(manifest: dict[str, Any], cfg: dict[str, Any]) -> dict[st
             "files": files_input,
         },
         version=str(cfg.get("synthesis_prompt_version") or "") or None,
-        metadata={"provider": "claude"},
+        metadata={"provider": provider},
     ) as span:
-        data = claude_json(prompt, cfg, system, generation_name="synthesize-profile")
+        data = _live_json(
+            provider, prompt, cfg, system, generation_name="synthesize-profile"
+        )
         span.update(
             output={
                 "primary_genre": data.get("primary_genre"),
                 "ambiguity": data.get("ambiguity"),
                 "conflicts": data.get("conflicts"),
-                "provider": "claude",
+                "provider": provider,
             }
         )
     data["corpus_version"] = manifest["corpus_version"]
     data["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    data["provider"] = "claude"
+    data["provider"] = provider
     data["empty"] = False
     return data
 
@@ -1234,7 +1264,7 @@ def review_text(
     provider = str(cfg.get("provider") or "mock")
     if provider == "mock":
         result = mock_review(text, profile, path)
-    else:
+    elif provider in ("cursor", "claude"):
         system = (
             "You are a writing-voice reviewer. "
             "Compare TEXT to the frozen VOICE_PROFILE. "
@@ -1259,13 +1289,17 @@ def review_text(
             },
             version=str(cfg.get("review_schema_version") or "") or None,
             metadata={
-                "provider": "claude",
+                "provider": provider,
                 "corpus_version": str(profile.get("corpus_version") or ""),
             },
         ) as span:
             try:
-                data = claude_json(
-                    prompt, cfg, system, generation_name="review-against-profile"
+                data = _live_json(
+                    provider,
+                    prompt,
+                    cfg,
+                    system,
+                    generation_name="review-against-profile",
                 )
                 violations = data.get("violations") or []
                 for v in violations:
@@ -1275,13 +1309,13 @@ def review_text(
                 result = {
                     "violations": violations,
                     "corpus_version": profile.get("corpus_version"),
-                    "provider": "claude",
+                    "provider": provider,
                 }
                 span.update(
                     output={
                         "violations": violations,
                         "corpus_version": profile.get("corpus_version"),
-                        "provider": "claude",
+                        "provider": provider,
                     }
                 )
             except Exception as exc:
@@ -1289,7 +1323,7 @@ def review_text(
                     "violations": [],
                     "error": str(exc),
                     "corpus_version": profile.get("corpus_version"),
-                    "provider": "claude",
+                    "provider": provider,
                 }
                 span.update(
                     level="ERROR",
@@ -1297,9 +1331,19 @@ def review_text(
                     output={
                         "error": str(exc),
                         "corpus_version": profile.get("corpus_version"),
-                        "provider": "claude",
+                        "provider": provider,
                     },
                 )
+    else:
+        result = {
+            "violations": [],
+            "error": (
+                f"provider {provider!r} is not implemented. "
+                "Use mock, cursor, or claude."
+            ),
+            "corpus_version": profile.get("corpus_version"),
+            "provider": provider,
+        }
 
     atomic_write_json(cache_path, result)
     return result
