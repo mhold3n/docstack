@@ -14,7 +14,15 @@ Agent note: this is the single definition of how docstack prose meets the voice 
 - `kind: "rule"`. A model-judged breach of a rule id that counting cannot decide (R1, R2, R4 placement, R7, R8, R10 to R18, G2 to G5).
 - `kind: "voice"`, with `rule_id: "voice:<attribute>"`. A profile note that no rule contradicts.
 
-**When it runs.** On every prose deliverable that technical-writing governs, as its three tiers define it. It does not run on chat replies, commit messages, API reference, or UI strings. Each review is one model call through the Cursor agent CLI and takes minutes, so per-reply use would stall the chat.
+**When it runs.** **VOICE_REVIEW_TRIGGER:** The trigger is the skill, not the channel. When prose is governed by technical-writing (reports, method justifications, analysis write-ups, RFCs and READMEs, doc pages, or PR descriptions that carry an argument, and a drafted passage a user asks for even if returned in chat) the voice review runs. Ordinary conversational replies, status messages, commit messages, API reference, and UI strings do not invoke technical-writing and get no review. **RFC_SCOPE_TIER:** RFCs that carry an argument belong in the middle scope tier (R1 through R9 and G1 through G5). Each review is one model call through the Cursor agent CLI and takes minutes, so ungoverned chat would stall if every reply were reviewed. Before drafting governed prose, apply [Variation levers (before drafting)](../technical-writing/SKILL.md#variation-levers-before-drafting).
+
+**MCP tools exposed by `plugin-docstack-voice`:** `get_voice_profile`, `ensure_voice_corpus`, `check_zone`, `start_review`, `get_review`, `review_file`, `review_text`.
+
+**`get_review` statuses (today).**
+- `running` — the background job has not finished; call `get_review` again with the same `job_id` (the response includes `elapsed_sec`).
+- `done` — the full review finished; use `result` (zone, rule, and voice entries) and apply the voice-review steps.
+- `failed` — the job raised an error; report `error` and do not claim enforcement for model-judged rules (zone results from an earlier `check_zone` on the same draft still bind).
+- `unknown` — no job matches `job_id` (server restart or bad id); run `start_review` again on the draft.
 
 ## Steps
 
@@ -24,7 +32,7 @@ Agent note: this is the single definition of how docstack prose meets the voice 
    - Call `start_review` with the final draft as `text`, keep the `job_id`, and call `get_review` with it until `status` is `done` or `failed`. Each `get_review` waits up to 25 seconds and returns `running` with `elapsed_sec` if the job is not finished. Starting the same text again returns the running job. Text over 60000 characters is refused, not cut. Review it in sections.
 3. Pick which results bind, by deliverable:
    - Report, method justification, analysis write-up: every result binds.
-   - README, how-to, doc page, or PR description that carries an argument: R1 to R9 and G1 to G5 bind. Skip R10 to R18 and every zone result except G1. Name what you skipped.
+   - README, how-to, doc page, PR description, or RFC that carries an argument: R1 to R9 and G1 to G5 bind. Skip R10 to R18 and every zone result except G1. Name what you skipped.
 4. Fix each binding violation by its `rule_id`, and keep the draft's propositions. The fix may change sentence shape and wording. It must not change a claim, a number, a condition, or a quoted passage. A zone result says what to move, for example "add a short direct statement". Do not pad or trim to land inside a range. Change a sentence only for the reason its rule gives.
 5. Run the check once more on the fixed text. Do not loop past a second pass.
 6. Return or save the fixed prose. In the reply, list the violations that remain, each with its `rule_id`, and list `suppressed_voice_notes` in one line. Or say that none remain.
