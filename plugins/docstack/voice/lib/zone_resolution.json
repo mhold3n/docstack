@@ -1,0 +1,225 @@
+{
+  "_doc": "Measured forensic metric resolution for two reference reports. A metric is flaggable at a word-length bucket only when hold-out false-positive rate <= 3% and k80 <= 3.0. Regenerate when reference files change.",
+  "forensics_resolution_version": 1,
+  "seed": 0,
+  "reference_corpus_sha256": "5f924f83b657f26457aae8a2ed62d7621e058bb70aaa512273d2ffa2f0c29e9d",
+  "regenerate_command": "cd plugins/docstack && CURSOR_VOICE_ROOT=${CURSOR_VOICE_ROOT:-/tmp/swarm-d-zone-root} /Users/maxholden/.cursor/voice/.venv/bin/python -m voice.tests.fp_measurement --write",
+  "buckets": [
+    150,
+    300,
+    600
+  ],
+  "thresholds": {
+    "holdout_fp_max": 0.03,
+    "k80_max": 3.0
+  },
+  "metrics": {
+    "short_sentence_share": {
+      "150": {
+        "holdout_fp_rate": 0.045455,
+        "k80": 8.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "300": {
+        "holdout_fp_rate": 0.113636,
+        "k80": 8.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "600": {
+        "holdout_fp_rate": 0.128788,
+        "k80": 10.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      }
+    },
+    "long_sentence_share": {
+      "150": {
+        "holdout_fp_rate": 0.007576,
+        "k80": 5.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "300": {
+        "holdout_fp_rate": 0.0,
+        "k80": 10.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "600": {
+        "holdout_fp_rate": 0.121212,
+        "k80": 8.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      }
+    },
+    "hedge_per_1k": {
+      "150": {
+        "holdout_fp_rate": 0.015152,
+        "k80": 2.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": true
+      },
+      "300": {
+        "holdout_fp_rate": 0.05303,
+        "k80": 3.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "600": {
+        "holdout_fp_rate": 0.022727,
+        "k80": 3.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": true
+      }
+    },
+    "contrast_per_1k": {
+      "150": {
+        "holdout_fp_rate": 0.068182,
+        "k80": 3.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "300": {
+        "holdout_fp_rate": 0.121212,
+        "k80": 4.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "600": {
+        "holdout_fp_rate": 0.219697,
+        "k80": 6.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      }
+    },
+    "restriction_per_1k": {
+      "150": {
+        "holdout_fp_rate": 0.007576,
+        "k80": 3.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": true
+      },
+      "300": {
+        "holdout_fp_rate": 0.083333,
+        "k80": 5.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "600": {
+        "holdout_fp_rate": 0.212121,
+        "k80": 8.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      }
+    },
+    "demonstrative_per_1k": {
+      "150": {
+        "holdout_fp_rate": 0.0,
+        "k80": 3.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": true
+      },
+      "300": {
+        "holdout_fp_rate": 0.0,
+        "k80": 3.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": true
+      },
+      "600": {
+        "holdout_fp_rate": 0.075758,
+        "k80": 4.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      }
+    },
+    "fragment_share": {
+      "150": {
+        "holdout_fp_rate": 0.015152,
+        "k80": 2.5,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": true
+      },
+      "300": {
+        "holdout_fp_rate": 0.05303,
+        "k80": 2.5,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "600": {
+        "holdout_fp_rate": 0.098485,
+        "k80": 3.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      }
+    },
+    "sentence_length_dispersion": {
+      "150": {
+        "holdout_fp_rate": 0.0,
+        "k80": 10.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "300": {
+        "holdout_fp_rate": 0.068182,
+        "k80": null,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      },
+      "600": {
+        "holdout_fp_rate": 0.083333,
+        "k80": null,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      }
+    },
+    "deictic_rate": {
+      "150": {
+        "holdout_fp_rate": 0.0,
+        "k80": 2.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": true
+      },
+      "300": {
+        "holdout_fp_rate": 0.0,
+        "k80": 2.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": true
+      },
+      "600": {
+        "holdout_fp_rate": 0.015152,
+        "k80": 4.0,
+        "draws_fp": 132,
+        "draws_power": 200,
+        "flaggable": false
+      }
+    }
+  }
+}
