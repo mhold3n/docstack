@@ -1310,6 +1310,17 @@ REVIEW_SYSTEM = (
 )
 
 
+# Model-written severities vary ("high", "critical", "medium"). stylectl reads
+# anything outside warning-like words as block-level, so map to the two values the
+# pipeline defines. "error" is block-eligible. Unknown words become "warning",
+# because an unreadable severity must not gate a stop hook.
+_ERROR_WORDS = {"error", "high", "critical", "major", "severe", "blocker"}
+
+
+def _normalize_severity(value: Any) -> str:
+    return "error" if str(value or "").strip().lower() in _ERROR_WORDS else "warning"
+
+
 def _reference_texts(root: Path) -> dict[str, str]:
     """Full text of every active reference, keyed by file name (the zone source)."""
     return {
@@ -1446,6 +1457,7 @@ def review_text(
                     v.setdefault("tool", "voice")
                     v.setdefault("file", path)
                     v["kind"] = "rule" if rid in rules.ids else "voice"
+                    v["severity"] = _normalize_severity(v.get("severity"))
                     v["quote_verified"] = bool(v.get("evidence_quote")) and (
                         str(v["evidence_quote"]) in text
                     )
@@ -1486,6 +1498,29 @@ def review_text(
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(cache_path, result)
     return result
+
+
+def check_zone(
+    text: str, *, path: str = "<stdin>", root: Path | None = None
+) -> dict[str, Any]:
+    """Run only the deterministic forensic zone check. No model, returns in ms.
+
+    Agent note: this is the part of ``review_text`` that is safe to call on every
+    draft inside a writing turn. It does not read the technical-writing skill or
+    the profile, and it never writes the review cache. An empty corpus or a
+    corpus with fewer than two references returns an explicit result, not a pass.
+    """
+    root = root or VOICE_ROOT
+    cfg = load_config(root)
+    if not cfg.get("enabled", True):
+        return {"violations": [], "disabled": True}
+    refs = _reference_texts(root)
+    if not refs:
+        return {"violations": [], "empty_corpus": True}
+    try:
+        return forensics.check_passage(text, refs, path)
+    except ValueError as exc:
+        return {"violations": [], "error": str(exc)}
 
 
 def review_file(path: Path, root: Path | None = None) -> dict[str, Any]:

@@ -22,13 +22,17 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 LIB = Path(__file__).resolve().parents[1] / "lib"
+MCP = Path(__file__).resolve().parents[1] / "mcp"
 sys.path.insert(0, str(LIB))
+sys.path.insert(0, str(MCP))
 
 import forensics  # noqa: E402
+import server  # noqa: E402
 import skill_rules  # noqa: E402
 import voice_core  # noqa: E402
 
@@ -190,7 +194,7 @@ class ReviewTest(unittest.TestCase):
                 "violations": [
                     {"rule_id": "R1", "severity": "warning", "evidence_quote": "I think",
                      "message": "m", "suggested_fix": "f", "span": {"start_line": 1, "end_line": 1}},
-                    {"rule_id": "voice:tone", "evidence_quote": "not in text", "message": "m"},
+                    {"rule_id": "voice:tone", "evidence_quote": "not in text", "message": "m", "severity": "high"},
                     {"rule_id": "made_up_rule", "message": "m"},
                 ],
                 "suppressed_voice_notes": [{"note": "one pole", "overridden_by": "R3"}],
@@ -221,6 +225,8 @@ class ReviewTest(unittest.TestCase):
         by_id = {v["rule_id"]: v for v in result["violations"] if v.get("kind") != "zone"}
         self.assertEqual(set(by_id), {"R1", "voice:tone"})
         self.assertEqual(by_id["R1"]["kind"], "rule")
+        self.assertEqual(by_id["R1"]["severity"], "warning")
+        self.assertEqual(by_id["voice:tone"]["severity"], "error")
         self.assertTrue(by_id["R1"]["quote_verified"])
         self.assertEqual(by_id["voice:tone"]["kind"], "voice")
         self.assertFalse(by_id["voice:tone"]["quote_verified"])
@@ -238,6 +244,71 @@ class ReviewTest(unittest.TestCase):
         )
         second = voice_core.review_text("The study was done.", root=self.tmp)
         self.assertNotEqual(first["rules_version"], second["rules_version"])
+
+
+class McpJobTest(unittest.TestCase):
+    """start_review and get_review keep each MCP request short and idempotent."""
+
+    def setUp(self) -> None:
+        self.original = voice_core.review_text
+        self.addCleanup(setattr, voice_core, "review_text", self.original)
+        server._JOBS.clear()
+        self.addCleanup(server._JOBS.clear)
+
+    def test_start_is_idempotent_while_running_and_get_returns_the_result(self) -> None:
+        release = threading.Event()
+
+        def slow(text, *, path="<stdin>", root=None, use_cache=True):  # noqa: ANN001
+            release.wait(5)
+            return {"violations": [], "provider": "stub"}
+
+        voice_core.review_text = slow
+        first = server.start_review("Some text.", "p.md")
+        second = server.start_review("Some text.", "p.md")
+        self.assertEqual(first["job_id"], second["job_id"])
+        self.assertTrue(second["reused"])
+        running = server.get_review(first["job_id"], 0.2)
+        self.assertEqual(running["status"], "running")
+        release.set()
+        done = server.get_review(first["job_id"], 5)
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["result"]["provider"], "stub")
+
+    def test_a_crashing_review_is_reported_as_failed(self) -> None:
+        def boom(text, *, path="<stdin>", root=None, use_cache=True):  # noqa: ANN001
+            raise RuntimeError("boom")
+
+        voice_core.review_text = boom
+        job = server.start_review("x", "p.md")
+        out = server.get_review(job["job_id"], 5)
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("boom", out["error"])
+
+    def test_unknown_job_is_explicit(self) -> None:
+        self.assertEqual(server.get_review("nope", 0)["status"], "unknown")
+
+    def test_wait_is_capped_below_the_mcp_limit(self) -> None:
+        self.assertLessEqual(server._WAIT_MAX_SEC, 40)
+
+
+class CheckZoneToolTest(unittest.TestCase):
+    def test_check_zone_needs_no_model_and_reports_g1(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="voice-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        active = tmp / "references" / "active"
+        active.mkdir(parents=True)
+        for name, body in REFS.items():
+            (active / name).write_text(body)
+        (tmp / "config.yaml").write_text("enabled: true\nprovider: cursor\nbanks:\n  enabled: false\n")
+        result = voice_core.check_zone("I think so. Does it?", root=tmp)
+        self.assertEqual({v["rule_id"] for v in result["violations"]}, {"G1"})
+
+    def test_empty_corpus_is_explicit(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="voice-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "references" / "active").mkdir(parents=True)
+        (tmp / "config.yaml").write_text("enabled: true\nbanks:\n  enabled: false\n")
+        self.assertTrue(voice_core.check_zone("A.", root=tmp)["empty_corpus"])
 
 
 if __name__ == "__main__":
