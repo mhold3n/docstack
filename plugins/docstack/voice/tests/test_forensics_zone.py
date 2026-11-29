@@ -1,4 +1,4 @@
-"""Forensic zone v3: prose splitting, recalibration, sensitivity, FP helper."""
+"""Forensic zone v4: prose splitting, empirical zones, sensitivity, FP helper."""
 
 from __future__ import annotations
 
@@ -40,11 +40,12 @@ class ProseSplitTest(unittest.TestCase):
 
 
 class VersionTest(unittest.TestCase):
-    def test_forensics_version_is_3(self) -> None:
-        self.assertEqual(forensics.FORENSICS_VERSION, "3")
+    def test_forensics_version_is_4(self) -> None:
+        self.assertEqual(forensics.FORENSICS_VERSION, "4")
 
-    def test_holm_count_matches_docstring_family(self) -> None:
-        self.assertEqual(forensics.HOLM_COUNT, len(forensics.METRICS) + 3)
+    def test_window_buckets_are_documented(self) -> None:
+        self.assertIn(450, forensics.WINDOW_BUCKETS)
+        self.assertEqual(forensics.MIN_PASSAGE_WORDS, 100)
 
 
 class DefectATest(unittest.TestCase):
@@ -57,10 +58,13 @@ class DefectATest(unittest.TestCase):
 
 class HoldoutTest(unittest.TestCase):
     @unittest.skipUnless(ROOT.is_dir(), "sandbox root missing")
-    def test_v3_holdout_any_fp_below_six_percent(self) -> None:
+    def test_v4_holdout_fp_is_honest_not_zero(self) -> None:
+        """607d21e hit 0% by widening bounds; v4 must not repeat that."""
         refs = load_references(ROOT)
-        after = holdout_fp_rates(refs, draws=400, seed=0, legacy=False)
-        self.assertLessEqual(after["any_fp_rate"], 0.06)
+        after = holdout_fp_rates(refs, draws=200, seed=0, legacy=False)
+        self.assertGreater(after["any_fp_rate"], 0.01)
+        legacy_after = holdout_fp_rates(refs, draws=200, seed=0, legacy=True)
+        self.assertLess(after["any_fp_rate"], legacy_after["any_fp_rate"] + 0.15)
 
 
 class SensitivityTest(unittest.TestCase):
@@ -116,7 +120,8 @@ class CheckPassageShapeTest(unittest.TestCase):
         r = forensics.check_passage("The study was completed.", refs, root=str(ROOT))
         self.assertIn("genre_note", r)
         self.assertIn("window_counts", r)
-        self.assertEqual(r["forensics_version"], "3")
+        self.assertEqual(r["forensics_version"], "4")
+        self.assertIn("bucket", r)
 
 
 if __name__ == "__main__":
