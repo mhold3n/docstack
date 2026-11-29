@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""docstack-live: refresh the installed docstack plugin and prove whether it is live.
+
+Agent note: one command replaces the manual "is it on or off" loop.
+
+  docstack-live status    Compare origin/main with what Cursor actually runs.
+  docstack-live refresh   Make Cursor run origin/main, then run status.
+
+"Live" is decided by content, not by commit name. The plugin files Cursor loaded
+must equal the blobs under plugins/docstack on origin/main, the IDE log must show
+that install as the loaded one, the voice MCP process must run from it, and the
+voicectl runtime link must point into it. A main commit that only touches files
+outside plugins/docstack (such as this tool) does not make the install stale.
+
+Facts this tool depends on, each observed on this machine (Nov 2026):
+- A marketplace added with --git-ref is pinned to the resolved commit. Reindexing
+  a pinned marketplace never moves it, so refresh replaces a pinned record with
+  an unpinned one. Removing a marketplace also drops its installed plugin.
+- The `agent` CLI has no non-interactive install or update. The installed plugin
+  details screen offers only Uninstall, so refresh reinstalls through the
+  interactive /plugins screen, driven in a pty with text checks at every step.
+- `agent plugin marketplace update` makes the running IDE reload plugins, which
+  re-reads skills and restarts the voice MCP from the new install path. If the
+  IDE does not pick up the new install, status says so and names the fallback
+  (Developer: Reload Window).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import time
+from pathlib import Path
+
+REPO_URL = "https://github.com/mhold3n/docstack"
+PLUGIN_SUBDIR = "plugins/docstack"
+PLUGIN_NAME = "docstack"
+HOME = Path.home()
+AGENT = Path(shutil.which("agent") or HOME / ".local" / "bin" / "agent")
+CACHE_ROOT = HOME / ".cursor" / "plugins" / "cache"
+VOICE_ROOT = Path(os.environ.get("CURSOR_VOICE_ROOT", HOME / ".cursor" / "voice"))
+CURSOR_LOGS = HOME / "Library" / "Application Support" / "Cursor" / "logs"
+CLAUDE_INSTALLED = HOME / ".claude" / "plugins" / "installed_plugins.json"
+REPO = Path(__file__).resolve().parent.parent
+IGNORED_PARTS = {".venv", "__pycache__", ".DS_Store"}
+ANSI = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[=>()][0-9A-Za-z]?")
+
+
+def run(args: list[str], check: bool = True, cwd: Path | None = None) -> str:
+    """Run a command and return stdout. Raise with stderr when check is set."""
+    proc = subprocess.run(args, capture_output=True, text=True, cwd=cwd)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return proc.stdout
+
+
+# --------------------------------------------------------------------------
+# Expected content: blobs of plugins/docstack on origin/main.
+# --------------------------------------------------------------------------
+
+def main_tree() -> tuple[str, dict[str, str]]:
+    """Fetch origin/main in the local clone and map plugin-relative paths to blob ids."""
+    run(["git", "-C", str(REPO), "fetch", "-q", "origin", "main"])
+    sha = run(["git", "-C", str(REPO), "rev-parse", "origin/main"]).strip()
+    listing = run(["git", "-C", str(REPO), "ls-tree", "-r", "origin/main", PLUGIN_SUBDIR])
+    blobs: dict[str, str] = {}
+    for line in listing.splitlines():
+        meta, path = line.split("\t", 1)
+        _mode, kind, blob = meta.split()
+        if kind == "blob":
+            blobs[path[len(PLUGIN_SUBDIR) + 1:]] = blob
+    return sha, blobs
+
+
+def git_blob_id(path: Path) -> str:
+    """Compute the git blob id of a file without shelling out per file."""
+    data = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def compare_install(install: Path, expected: dict[str, str]) -> tuple[int, int, list[str]]:
+    """Return (missing, different, sample) for an install dir against expected blobs."""
+    missing = different = 0
+    sample: list[str] = []
+    for rel, blob in expected.items():
+        target = install / rel
+        if not target.is_file():
+            missing += 1
+            sample.append(f"missing {rel}")
+        elif git_blob_id(target) != blob:
+            different += 1
+            sample.append(f"differs {rel}")
+    return missing, different, sample[:5]
+
+
+# --------------------------------------------------------------------------
+# Observed state: marketplace records, cache dirs, IDE log, processes.
+# --------------------------------------------------------------------------
+
+def marketplace_records() -> list[dict]:
+    """Return every marketplace record on this account that points at REPO_URL."""
+    data = json.loads(run([str(AGENT), "plugin", "marketplace", "list", "--format", "json"]))
+    records = data if isinstance(data, list) else data.get("marketplaces", [])
+    norm = REPO_URL.rstrip("/").removesuffix(".git")
+    return [r for r in records if str(r.get("gitUrl", "")).rstrip("/").removesuffix(".git") == norm]
+
+
+def install_dirs() -> list[Path]:
+    """Every cached docstack install, newest first."""
+    dirs = [Path(p) for p in glob.glob(str(CACHE_ROOT / "*" / PLUGIN_NAME / "*")) if Path(p).is_dir()]
+    return sorted(dirs, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})")
+LOADED = re.compile(r"Found cached plugin: docstack at (\S+)")
+ENABLED = re.compile(r"Adding enabled plugin: docstack from (\w+)")
+
+
+def ide_log_state() -> dict:
+    """Latest docstack load events across this Cursor session's plugin logs."""
+    sessions = sorted(CURSOR_LOGS.glob("*/"), key=lambda p: p.stat().st_mtime, reverse=True)
+    state = {"loaded_path": None, "loaded_at": None, "enabled_sha": None, "log": None}
+    if not sessions:
+        return state
+    for log in sessions[0].glob("window*/exthost/anysphere.cursor-agent-host/Cursor Plugins.*.log"):
+        for line in log.read_text(errors="replace").splitlines():
+            ts = LOG_TS.match(line)
+            if not ts:
+                continue
+            if (m := LOADED.search(line)) and (state["loaded_at"] is None or ts.group(1) >= state["loaded_at"]):
+                state.update(loaded_path=m.group(1), loaded_at=ts.group(1), log=str(log))
+            if m := ENABLED.search(line):
+                state["enabled_sha"] = m.group(1)
+    return state
+
+
+def voice_mcp_paths() -> list[str]:
+    """Install roots of running docstack voice MCP servers."""
+    out = run(["ps", "-axo", "command"])
+    roots = []
+    for line in out.splitlines():
+        m = re.search(r"(\S*/plugins/cache/[^ ]*?/docstack/[0-9a-f]+)/voice/mcp/server\.py", line)
+        if m:
+            roots.append(m.group(1))
+    return sorted(set(roots))
+
+
+def claude_docstack() -> bool:
+    """True when Claude Code still registers docstack, which Cursor imports as a second copy."""
+    if not CLAUDE_INSTALLED.is_file():
+        return False
+    plugins = json.loads(CLAUDE_INSTALLED.read_text()).get("plugins", {})
+    return any(PLUGIN_NAME in key for key in plugins)
+
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+
+def status() -> int:
+    """Print one row per check and return 0 only when every check passes."""
+    rows: list[tuple[str, bool, str]] = []
+    sha, expected = main_tree()
+    rows.append(("origin/main", True, f"{sha[:12]} ({len(expected)} plugin files)"))
+
+    records = marketplace_records()
+    pinned = [r["name"] for r in records if r.get("gitRef")]
+    rows.append((
+        "marketplace",
+        len(records) == 1 and not pinned,
+        ", ".join(f"{r['name']}{' pinned ' + r['gitRef'][:12] if r.get('gitRef') else ' tracks default branch'}" for r in records)
+        or "no marketplace for the repo",
+    ))
+
+    log = ide_log_state()
+    loaded = Path(log["loaded_path"]) if log["loaded_path"] else None
+    if loaded and loaded.is_dir():
+        missing, different, sample = compare_install(loaded, expected)
+        ok = missing == 0 and different == 0
+        detail = f"{loaded.parent.parent.name}/{loaded.name[:12]} at {log['loaded_at']}"
+        if not ok:
+            detail += f"; {missing} missing, {different} differ ({'; '.join(sample)})"
+        rows.append(("IDE loaded install == main", ok, detail))
+    else:
+        rows.append(("IDE loaded install == main", False, f"no loaded docstack in latest IDE log ({log['loaded_path']})"))
+
+    others = [d for d in install_dirs() if loaded is None or d != loaded]
+    rows.append(("no other docstack installs", not others, ", ".join(str(d) for d in others) or "none"))
+    rows.append(("no Claude-imported docstack", not claude_docstack(), str(CLAUDE_INSTALLED)))
+
+    mcp = voice_mcp_paths()
+    rows.append((
+        "voice MCP runs from loaded install",
+        loaded is not None and str(loaded) in mcp,
+        ", ".join(mcp) or "no docstack voice MCP process",
+    ))
+
+    runtime = VOICE_ROOT / "runtime"
+    target = os.readlink(runtime) if runtime.is_symlink() else None
+    rows.append((
+        "voicectl runtime -> loaded install",
+        loaded is not None and target == str(loaded / "voice"),
+        str(target),
+    ))
+
+    for name, ok, detail in rows:
+        print(f"{'PASS' if ok else 'FAIL'}  {name:36} {detail}")
+    live = all(ok for _, ok, _ in rows)
+    print("LIVE: docstack in Cursor matches origin/main" if live else "NOT LIVE: see FAIL rows")
+    return 0 if live else 1
+
+
+# --------------------------------------------------------------------------
+# refresh: interactive /plugins driver
+# --------------------------------------------------------------------------
+
+class AgentTui:
+    """Drive `agent` /plugins in a pty. Every step waits for expected screen text."""
+
+    def __init__(self) -> None:
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir("/tmp")
+            os.execv(str(AGENT), [str(AGENT)])
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+        self.buf = ""
+
+    def pump(self, seconds: float) -> None:
+        """Read pty output for a fixed window into the stripped buffer."""
+        end = time.time() + seconds
+        while time.time() < end:
+            ready, _, _ = select.select([self.fd], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(self.fd, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            self.buf += ANSI.sub("", chunk.decode("utf-8", "replace"))
+
+    def mark(self) -> int:
+        """Position in the buffer; later waits only look past it."""
+        return len(self.buf)
+
+    def wait_for(self, pattern: str, timeout: float, since: int = 0) -> re.Match | None:
+        """Wait until pattern appears in output after `since`."""
+        end = time.time() + timeout
+        while time.time() < end:
+            m = re.search(pattern, self.buf[since:])
+            if m:
+                return m
+            self.pump(0.5)
+        return None
+
+    def send(self, data: str) -> None:
+        os.write(self.fd, data.encode())
+        self.pump(0.8)
+
+    def expect(self, pattern: str, timeout: float, since: int, step: str) -> re.Match:
+        """wait_for that raises with the tail of the screen when the step fails."""
+        m = self.wait_for(pattern, timeout, since)
+        if not m:
+            tail = re.sub(r"\s+", " ", self.buf[-600:])
+            raise RuntimeError(f"/plugins step '{step}' did not show /{pattern}/. Screen tail: {tail}")
+        return m
+
+    def close(self) -> None:
+        for key in ("\x1b", "\x1b", "\x03", "\x03"):
+            try:
+                os.write(self.fd, key.encode())
+            except OSError:
+                break
+            self.pump(0.3)
+        try:
+            os.kill(self.pid, 9)
+            os.waitpid(self.pid, 0)
+        except OSError:
+            pass
+
+
+DOWN = "\x1b[B"
+
+
+def open_plugins(tui: AgentTui) -> None:
+    """Start the TUI, accept workspace trust for /tmp if asked, open /plugins."""
+    tui.expect(r"Cursor Agent|Workspace Trust", 40, 0, "start")
+    if "Workspace Trust" in tui.buf:
+        tui.send("a")
+        tui.expect(r"Cursor Agent", 30, 0, "trust")
+    tui.pump(2)
+    mark = tui.mark()
+    tui.send("/plugins")
+    tui.expect(r"/plugin", 15, mark, "type /plugins")
+    mark = tui.mark()
+    tui.send("\r")
+    tui.expect(r"Type to search", 60, mark, "plugins screen")
+
+
+def tui_uninstall(tui: AgentTui) -> bool:
+    """Uninstall docstack from the Installed tab. Return False when it is not installed."""
+    mark = tui.mark()
+    tui.send(PLUGIN_NAME)
+    if not tui.wait_for(r"docstack \(", 15, mark):
+        tui.send("\x1b")  # with text in the search box, Esc clears it
+        return False
+    mark = tui.mark()
+    tui.send("\r")
+    tui.expect(r"Uninstall", 20, mark, "installed details")
+    for _ in range(6):
+        if re.search(r"→\s*Uninstall", tui.buf[-400:]):
+            break
+        tui.send(DOWN)
+    else:
+        raise RuntimeError("could not select Uninstall on the docstack details screen")
+    mark = tui.mark()
+    tui.send("\r")
+    tui.pump(3)
+    if re.search(r"(?i)confirm|are you sure|\by/n\b", tui.buf[mark:]):
+        tui.send("y")
+        tui.pump(1)
+        tui.send("\r")
+    tui.expect(r"(?i)uninstalled|removed|Type to search", 60, mark, "uninstall")
+    return True
+
+
+def tui_install(tui: AgentTui, marketplace: str) -> None:
+    """Install docstack from `marketplace` at user scope through the Marketplace tab."""
+    # Called with an empty search box; Esc here would close the screen.
+    mark = tui.mark()
+    tui.send("\t")
+    tui.expect(r"more below", 90, mark, "marketplace list")
+    mark = tui.mark()
+    tui.send(PLUGIN_NAME)
+    tui.expect(r"docstack", 30, mark, "search docstack")
+    for _ in range(4):
+        mark = tui.mark()
+        tui.send("\r")
+        m = tui.expect(r"Marketplace: (\S+)", 20, mark, "plugin details")
+        if m.group(1) == marketplace:
+            break
+        tui.send("\x1b")
+        tui.send(DOWN)
+    else:
+        raise RuntimeError(f"no docstack entry from marketplace {marketplace} in /plugins")
+    mark = tui.mark()
+    tui.expect(r"Install for you", 20, 0, "install options")
+    tui.send("\r")
+    tui.expect(r"(?i)installing|installed", 60, mark, "install")
+
+
+# --------------------------------------------------------------------------
+# refresh
+# --------------------------------------------------------------------------
+
+def ensure_unpinned_marketplace() -> tuple[str, bool]:
+    """Leave exactly one unpinned marketplace for the repo. Return (name, replaced)."""
+    records = marketplace_records()
+    if len(records) == 1 and not records[0].get("gitRef"):
+        run([str(AGENT), "plugin", "marketplace", "update", records[0]["name"]])
+        return records[0]["name"], False
+    for rec in records:
+        print(f"refresh: removing marketplace {rec['name']} (pinned={rec.get('gitRef')})")
+        run([str(AGENT), "plugin", "marketplace", "remove", rec["name"]])
+    run([str(AGENT), "plugin", "marketplace", "add", REPO_URL])
+    records = marketplace_records()
+    if len(records) != 1 or records[0].get("gitRef"):
+        raise RuntimeError(f"marketplace re-add did not leave one unpinned record: {records}")
+    return records[0]["name"], True
+
+
+def wait_for_cache(expected: dict[str, str], timeout: float) -> Path | None:
+    """Wait for a cached docstack install whose content equals main."""
+    end = time.time() + timeout
+    while time.time() < end:
+        for d in install_dirs():
+            missing, different, _ = compare_install(d, expected)
+            if missing == 0 and different == 0:
+                return d
+        time.sleep(3)
+    return None
+
+
+def ensure_runtime(install: Path) -> None:
+    """Point VoiceRoot/runtime at the install and give it the venv run-voice-mcp.sh would make."""
+    voice = install / "voice"
+    py = voice / ".venv" / "bin" / "python"
+    if not py.exists():
+        run([sys.executable, "-m", "venv", str(voice / ".venv")])
+        run([str(py), "-m", "pip", "install", "-q", "-r", str(voice / "requirements.txt")])
+    link = VOICE_ROOT / "runtime"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(voice)
+
+
+def wait_ide_loaded(install: Path, timeout: float) -> bool:
+    """Wait for the IDE log to show this install as the loaded docstack."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if ide_log_state()["loaded_path"] == str(install):
+            return True
+        time.sleep(3)
+    return False
+
+
+def refresh() -> int:
+    """Make Cursor run origin/main docstack, then run status."""
+    sha, expected = main_tree()
+    print(f"refresh: target origin/main {sha[:12]}")
+    if claude_docstack():
+        run(["claude", "plugin", "uninstall", f"{PLUGIN_NAME}@{PLUGIN_NAME}"], check=False)
+    name, replaced = ensure_unpinned_marketplace()
+    print(f"refresh: marketplace {name} tracks the default branch (replaced={replaced})")
+
+    current = wait_for_cache(expected, 20 if not replaced else 0)
+    if current is None:
+        tui = AgentTui()
+        try:
+            open_plugins(tui)
+            if not replaced and tui_uninstall(tui):
+                print("refresh: uninstalled the stale docstack")
+                tui.close()
+                tui = AgentTui()
+                open_plugins(tui)
+            tui_install(tui, name)
+            print("refresh: installed docstack through /plugins")
+        finally:
+            tui.close()
+        current = wait_for_cache(expected, 180)
+        if current is None:
+            print("refresh: no cached install matched origin/main within 180 s")
+            return status()
+
+    ensure_runtime(current)
+    print(f"refresh: voicectl runtime -> {current / 'voice'}")
+
+    # A marketplace update makes the running IDE reload plugins (observed).
+    run([str(AGENT), "plugin", "marketplace", "update", name])
+    if wait_ide_loaded(current, 120):
+        print("refresh: IDE reloaded docstack from the new install")
+        end = time.time() + 60
+        while time.time() < end and str(current) not in voice_mcp_paths():
+            time.sleep(3)
+        # Old installs go only after the IDE and voice MCP have left them.
+        for stale in install_dirs():
+            if stale != current and str(stale) not in voice_mcp_paths():
+                print(f"refresh: removing stale cache {stale}")
+                shutil.rmtree(stale, ignore_errors=True)
+    else:
+        print("refresh: IDE did not reload within 120 s. Run Developer: Reload Window, then `docstack-live refresh` again.")
+    return status()
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[1] not in ("status", "refresh"):
+        print(__doc__)
+        return 2
+    return status() if argv[1] == "status" else refresh()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
