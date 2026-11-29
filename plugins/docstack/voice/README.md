@@ -66,6 +66,8 @@ Copy paths from Batch, then run `voicectl convert` yourself. Picklist does not c
 
 ## Config notes
 
+- `cursor.model` defaults to `grok-4.7-medium-fast` (`CURSOR_DEFAULT_MODEL` in `lib/voice_core.py`), the benchmark model for now. A value in config.yaml overrides it.
+- `grok-4.7-high` and `grok-4.7-high-fast` are not adopted yet. They will be added in a later change once their latency is measured under the same method.
 - `marker.output_dir: references/candidates`
 - `list_references` reads `references/active/` (sole corpus input)
 - Editing `authorship` changes `config_digest` and invalidates a cached profile

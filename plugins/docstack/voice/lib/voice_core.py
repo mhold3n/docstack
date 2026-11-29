@@ -35,6 +35,12 @@ VOICE_ROOT = Path(
 EXTRACTION_VERSION_DEFAULT = "2-marker"
 SYNTHESIS_PROMPT_VERSION_DEFAULT = "1"
 REVIEW_SCHEMA_VERSION_DEFAULT = "1"
+# Agent note: the benchmark model for every Cursor agent CLI call (review, picklist
+# judge). It is the default only; config.yaml cursor.model overrides it. The
+# measured fast option is grok-4.7-medium-fast. grok-4.7-high and high-fast are
+# not yet adopted here and will be added in a later change once their latency
+# is measured the same way.
+CURSOR_DEFAULT_MODEL = "grok-4.7-medium-fast"
 # Active corpus is Markdown/text only; PDF/DOCX enter via voicectl convert.
 PROSE_SUFFIXES = {".md", ".txt", ".rst", ".mdx"}
 # Tier directories under references/. Convert never writes into active/.
@@ -181,7 +187,7 @@ def load_config(root: Path | None = None) -> dict[str, Any]:
         "bin",
         shutil.which("agent") or str(Path.home() / ".local" / "bin" / "agent"),
     )
-    cursor.setdefault("model", "")
+    cursor.setdefault("model", CURSOR_DEFAULT_MODEL)
     cursor.setdefault("timeout_sec", 180)
     cfg["cursor"] = cursor
     # Marker defaults (materialize path); nested map for conversion cache keys.
