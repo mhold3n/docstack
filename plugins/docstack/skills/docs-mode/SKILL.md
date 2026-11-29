@@ -21,6 +21,7 @@ The remaining triggers live here:
 - A fork you could settle by drafting something → prototype it per `playbooks/prototype.md` instead of asking.
 - Docs that cross a page or section boundary → **architect** (information architecture first). Fan-out → **swarm**. Bakeoff → **arena**. Contested claims or structure → **interrogate**.
 - Prose, your reply included → **unslop**. Docs, RFCs, READMEs, PR descriptions, commit messages → **technical-writing**.
+- Prose deliverables (doc pages, reports, READMEs, PDF text, PR descriptions) → the voice review step in `voice-review.md`, inside the same turn and before the prose is final. Chat replies and commit messages skip it.
 - PDF create or visual review → **pdf**.
 - Before declaring done → prove it on the real artifact: rendered markdown or site, link check, style lint when present, PDF page PNGs via Poppler. "It looks fine in the editor" is not a pass.
 - Long or unattended work → **show-me-your-work**.

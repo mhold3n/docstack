@@ -18,15 +18,7 @@ Draft the proposition first, in whatever economical form it takes. Then add the 
 
 ## Voice review step (runs in the writing turn)
 
-After drafting, and before returning prose, run the voice check in the same turn.
-
-1. Call `review_text` on the `plugin-docstack-voice` MCP server with the full draft as `text`. If the draft is already saved in a file, call `review_file` with that path instead.
-2. Read each violation. Fix it by its `rule_id`, and keep the propositions of the draft. The voice check may change sentence shape and wording. It must not change a claim, a number, or a condition.
-3. Run the check once more on the fixed text. Do not loop past a second pass.
-4. Return the fixed prose, then a short list of the violations that remain, each with its `rule_id`.
-5. If the check returns an `error` or `empty_corpus`, say so in the reply. Do not claim voice enforcement for that draft.
-
-The voice profile is a statistical description of the reference reports, so treat its notes as a second reader's judgment and not as a rule that overrides R1 to R18.
+After drafting and before returning prose, run the voice review step defined in [`../docs-mode/voice-review.md`](../docs-mode/voice-review.md), in the same turn. Prose this skill returns is a deliverable even when it is returned in chat, so the step always runs here. Where a voice note conflicts with R1 to R18 or G1 to G5, the rule here wins.
 
 ## Argument shape
 
