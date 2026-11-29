@@ -16,6 +16,18 @@ disable-model-invocation: true
 
 Draft the proposition first, in whatever economical form it takes. Then add the condition, the constraint, or the contrast that the first form leaves open, in the same passage, without deleting the first form. Check the draft against each rule below, and report a violation only by naming the rule. Editing existing prose by this skill means preserving its propositions, and moving the sentences rather than rewriting the author's claims.
 
+## Voice review step (runs in the writing turn)
+
+After drafting, and before returning prose, run the voice check in the same turn.
+
+1. Call `review_text` on the `plugin-docstack-voice` MCP server with the full draft as `text`. If the draft is already saved in a file, call `review_file` with that path instead.
+2. Read each violation. Fix it by its `rule_id`, and keep the propositions of the draft. The voice check may change sentence shape and wording. It must not change a claim, a number, or a condition.
+3. Run the check once more on the fixed text. Do not loop past a second pass.
+4. Return the fixed prose, then a short list of the violations that remain, each with its `rule_id`.
+5. If the check returns an `error` or `empty_corpus`, say so in the reply. Do not claim voice enforcement for that draft.
+
+The voice profile is a statistical description of the reference reports, so treat its notes as a second reader's judgment and not as a rule that overrides R1 to R18.
+
 ## Argument shape
 
 ### R1. Specify progressively and keep the earlier claim visible
@@ -159,3 +171,4 @@ Changed: R1 (the earlier model stays visible), R5 (rather than).
 5. Are symbols defined, results separated from interpretation, and verification quantified (R12 to R14)?
 6. Are limitations numbered and conclusions tied to objectives (R15 to R18)?
 7. Are the guards respected, and no unslop conflict rule applied (G1 to G5)?
+8. Did the voice review step run, its violations get fixed by rule, and the remaining ones get reported (see the voice review step)?
