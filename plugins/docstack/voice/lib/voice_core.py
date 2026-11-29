@@ -781,6 +781,35 @@ def mock_synthesize(manifest: dict[str, Any], cfg: dict[str, Any]) -> dict[str, 
     }
 
 
+def _json_object_from_text(blob: str) -> dict[str, Any] | None:
+    """Parse a JSON object, including a fenced block or a prose prefix.
+
+    Cursor ask mode sometimes writes one sentence and then the object.
+    The object is the first ``{`` through the last ``}``.
+    """
+    text = blob.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\n?", "", text)
+        text = re.sub(r"\n?```$", "", text).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict):
+        return parsed
+    return None
+
+
 def _unwrap_json_object(raw: str) -> dict[str, Any]:
     """Parse stdout that may be bare JSON, fenced JSON, or a wrapper object."""
     text = raw.strip()
@@ -792,18 +821,16 @@ def _unwrap_json_object(raw: str) -> dict[str, Any]:
         for key in ("result", "resultText", "message", "text", "response"):
             inner = data.get(key)
             if isinstance(inner, str) and inner.strip():
-                blob = inner.strip()
-                if blob.startswith("```"):
-                    blob = re.sub(r"^```(?:json)?\n?", "", blob)
-                    blob = re.sub(r"\n?```$", "", blob)
-                try:
-                    parsed = json.loads(blob)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict):
+                parsed = _json_object_from_text(inner)
+                if parsed is not None:
                     return parsed
             if isinstance(inner, dict):
                 return inner
+        parsed = _json_object_from_text(text)
+        if parsed is not None and "session_id" not in data:
+            return parsed
+        if "session_id" in data or data.get("type") == "result":
+            raise RuntimeError("CLI envelope did not contain a JSON object")
         return data
     raise RuntimeError("expected JSON object")
 
@@ -995,13 +1022,23 @@ def _live_json(
     """Dispatch a live profile or review call.
 
     ``cursor`` uses the Cursor agent CLI (same argv as picklist).
+    Its workspace is an empty temp dir. VoiceRoot has thousands of cache
+    files, and ask mode indexes the workspace before it answers.
     ``claude`` stays for the fail-closed acceptance test only.
     Any other name raises. It must not be sent to Claude.
     """
     if provider == "cursor":
-        return cursor_json(
-            prompt, cfg, system, agent_name=generation_name
-        )
+        workspace = Path(tempfile.mkdtemp(prefix="voice-cursor-"))
+        try:
+            return cursor_json(
+                prompt,
+                cfg,
+                system,
+                workspace=workspace,
+                agent_name=generation_name,
+            )
+        finally:
+            shutil.rmtree(workspace, ignore_errors=True)
     if provider == "claude":
         return claude_json(
             prompt, cfg, system, generation_name=generation_name
