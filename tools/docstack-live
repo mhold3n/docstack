@@ -126,41 +126,65 @@ def install_dirs() -> list[Path]:
 LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})")
 LOADED = re.compile(r"Found cached plugin: docstack at (\S+)")
 ENABLED = re.compile(r"Adding enabled plugin: docstack from (\w+)")
+ENABLED_ANY = re.compile(r"Adding enabled plugin: ")
 RELOAD_DONE = re.compile(r"Plugins reload completed")
+# Live file is `Cursor Plugins.log`; rotates to `Cursor Plugins.<stamp>_<id>.log`.
+# `Cursor Plugins.*.log` misses the live name because `.*` needs a char before `.log`.
+PLUGIN_LOG_GLOB = "window*/exthost/anysphere.cursor-agent-host/Cursor Plugins*.log"
+# Toast after installUserPlugin in agent 2026.11.22-e9042b2:
+# `Installed ${displayName||name}${V ? "" : " (user scope)"}`.
+# Must not match the Installed tab or Uninstalled.
+INSTALL_SUCCESS = rf"Installed {re.escape(PLUGIN_NAME)}(?: \((?:user|project) scope\))?"
 
 
-def ide_log_state() -> dict:
+def ide_log_state(logs_root: Path | None = None) -> dict:
     """Latest docstack load events across this Cursor session's plugin logs.
+
+    ``logs_root`` is the Cursor logs directory (default ``CURSOR_LOGS``). Tests
+    pass a temp tree so they never read the real Cursor logs directory.
 
     ``enabled_now`` answers a different question from ``loaded_path``: after the
     most recent full plugin reload, was docstack in the enabled list? A load event
     can be older than an uninstall, so the load alone does not prove the plugin is
-    on. Each reload logs one "Adding enabled plugin" line per enabled plugin and
-    then "Plugins reload completed", so the flag is whether a docstack line sits
-    between the previous reload's end and the last reload's end.
+    on. Events from every matching log in the newest session are ordered by the
+    timestamp inside the line, never by glob order. A completed reload that
+    listed enabled plugins without docstack is an uninstall and clears the sha.
+    A completed reload with no enabled-plugin list (a stray second
+    "Plugins reload completed") leaves the prior sha in place.
     """
-    sessions = sorted(CURSOR_LOGS.glob("*/"), key=lambda p: p.stat().st_mtime, reverse=True)
+    root = CURSOR_LOGS if logs_root is None else logs_root
+    sessions = sorted(root.glob("*/"), key=lambda p: p.stat().st_mtime, reverse=True)
     state = {"loaded_path": None, "loaded_at": None, "enabled_sha": None, "log": None,
              "enabled_now": False, "reload_count": 0}
     if not sessions:
         return state
-    for log in sessions[0].glob("window*/exthost/anysphere.cursor-agent-host/Cursor Plugins.*.log"):
-        block_sha = None
+    timed: list[tuple[str, str, Path]] = []
+    for log in sessions[0].glob(PLUGIN_LOG_GLOB):
         for line in log.read_text(errors="replace").splitlines():
             ts = LOG_TS.match(line)
-            if not ts:
-                continue
-            if (m := LOADED.search(line)) and (state["loaded_at"] is None or ts.group(1) >= state["loaded_at"]):
-                state.update(loaded_path=m.group(1), loaded_at=ts.group(1), log=str(log))
-            if m := ENABLED.search(line):
-                block_sha = m.group(1)
-            if RELOAD_DONE.search(line):
-                # enabled_sha is the commit the backend registered for docstack in
-                # the latest reload, or None when docstack was not in the list.
+            if ts:
+                timed.append((ts.group(1), line, log))
+    timed.sort(key=lambda item: item[0])
+    block_sha = None
+    listed_any = False
+    for ts, line, log in timed:
+        if (m := LOADED.search(line)) and (state["loaded_at"] is None or ts >= state["loaded_at"]):
+            state.update(loaded_path=m.group(1), loaded_at=ts, log=str(log))
+        if m := ENABLED.search(line):
+            block_sha = m.group(1)
+            listed_any = True
+        elif ENABLED_ANY.search(line):
+            listed_any = True
+        if RELOAD_DONE.search(line):
+            state["reload_count"] += 1
+            if listed_any:
+                # Plugin list was emitted: docstack present sets the sha, absent
+                # is an uninstall. No list means this completed line is not a
+                # new census, so keep the prior enable.
                 state["enabled_now"] = block_sha is not None
                 state["enabled_sha"] = block_sha
-                state["reload_count"] += 1
-                block_sha = None
+            block_sha = None
+            listed_any = False
     return state
 
 
@@ -383,7 +407,7 @@ def tui_install(tui: AgentTui, marketplace: str) -> None:
     mark = tui.mark()
     tui.expect(r"Install for you", 20, 0, "install options")
     tui.send("\r")
-    tui.expect(r"(?i)installing|installed", 60, mark, "install")
+    tui.expect(INSTALL_SUCCESS, 60, mark, "install")
 
 
 # --------------------------------------------------------------------------
