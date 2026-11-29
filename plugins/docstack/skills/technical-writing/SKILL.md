@@ -8,7 +8,12 @@ disable-model-invocation: true
 
 **Intent.** This skill makes an agent write technical prose that reads like the engineer described in the forensic linguistic profile, using two of that engineer's reports (a pipe-flow lab report and a damper-modeling report) as the concrete case. It is not a generic technical-writing standard, and it does not optimize for brevity. When it works, the reader sees an argument that is built in steps, with each earlier claim still visible after a later condition narrows it. They also see constraints that rule out a plausible misreading, hedges only where a mechanism is unresolved, and flat statements where a result, a discrepancy, or an unsupported claim is established. If the output is uniformly short, uniformly polished, or silently replaces its first model with its second, the skill has not been applied. Evidence for every rule is in [`references/feature-matrix.md`](references/feature-matrix.md).
 
-**Scope.** The rules cover technical prose that carries an argument: reports, method choices, analysis write-ups, and explanations of a model. They do not govern READMEs, API reference, commit messages, or UI strings. For those, follow the target's own conventions, plus the unslop rules kept below.
+**Scope.** Three tiers, so no rule is applied to prose it was not derived from.
+- **Reports, method choices, analysis write-ups, and explanations of a model.** Every rule applies, R1 to R18 and G1 to G5, and the forensic zone check applies.
+- **READMEs, how-to pages, doc pages, and PR descriptions that carry an argument.** R1 to R9 and G1 to G5 apply. R10 to R18 (report structure) and the zone check do not, except G1.
+- **API reference, commit messages, and UI strings.** None of this skill applies. Follow the target's conventions plus the unslop rules kept below. No voice review runs.
+
+**Authority.** This file outranks `unslop` where the "Unslop" section below says so, and both outrank the voice profile. The voice MCP reads R1 to R18, G1 to G5, and that section from this file at review time, so the reviewer and the drafter use the same text.
 
 **Status of the evidence.** The profile is qualitative. It supports a description of this style, not a statistical identification of the author, and an agent must not claim otherwise. The profile describes spontaneous writing first and the formal reports second, and it says the formal correspondences are partial. Each rule below is therefore sourced in the matrix to the profile, to a report passage, or to both, and a rule with no report passage is marked "profile only".
 
@@ -18,7 +23,7 @@ Draft the proposition first, in whatever economical form it takes. Then add the 
 
 ## Voice review step (runs in the writing turn)
 
-After drafting and before returning prose, run the voice review step defined in [`../docs-mode/voice-review.md`](../docs-mode/voice-review.md), in the same turn. Prose this skill returns is a deliverable even when it is returned in chat, so the step always runs here. Where a voice note conflicts with R1 to R18 or G1 to G5, the rule here wins.
+After drafting and before returning prose, run the voice review step defined in [`../docs-mode/voice-review.md`](../docs-mode/voice-review.md), in the same turn. Prose this skill returns is a deliverable even when it is returned in chat, so the step always runs here. The reviewer cites only the rule ids in this file, plus `voice:` notes that no rule contradicts. It measures the forensic zone of the two reference reports itself, and it lists any voice note it dropped because a rule here overrides it. Do not re-judge a dropped note.
 
 ## Argument shape
 
@@ -35,7 +40,7 @@ After drafting and before returning prose, run the voice review step defined in 
 **Violation.** Every sentence the same length, either because long ones were split by reflex or because short ones were joined to look rigorous. Maximal economy is not the goal.
 
 ### R4. Let epistemic stance follow the speech act
-**Do.** Hedge a mechanism that is unresolved ("may", "I think", "does this mean"). State flatly any discrepancy, violated constraint, measured result, or unsupported claim ("This is false", "do not establish"). More than one hedge is fine in a passage that is open.
+**Do.** Hedge a mechanism that is unresolved with "may", "could", or "suggest", the hedges both reports use. State flatly any discrepancy, violated constraint, measured result, or unsupported claim ("This is false", "do not establish"). More than one hedge is fine in a passage that is open. The profile's first-person and question forms ("I think", "does this mean") mark spontaneous dialogue, so G1 keeps them out of report prose.
 **Violation.** A measured result wrapped in "may". A single hedge laid over an entire paragraph, or a confident tone on a mechanism nobody has tested.
 
 ### R5. Use contrast to carry the distinction
