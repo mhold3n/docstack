@@ -1373,7 +1373,10 @@ def build_review_system(zone: dict[str, Any]) -> str:
     qualitative_lines.append(
         "Also judge what counting cannot: whether a claim keeps its earlier "
         "form visible (R1), report structure and verification (R10 to R18), "
-        "and the guards (G2 to G5)."
+        "and the guards (G2 to G5). For G1, the zone counts only first and "
+        "second person and question marks; you judge its other artifacts: "
+        "interlocutor-directed repair and assistant-facing instructions "
+        "(deictic compression with a nearby antecedent is not an artifact)."
     )
     weak_lines: list[str] = []
     for row in zone.get("metrics") or []:
