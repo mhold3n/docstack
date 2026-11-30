@@ -71,7 +71,6 @@ pdftoppm -png $INPUT_PDF $OUTPUT_PREFIX
 
 ## Final checks
 
-- Before the final render, run the voice review step in `../docs-mode/voice-review.md` on the PDF's prose source.
 - Do not deliver until the latest PNG inspection shows zero visual or formatting defects worth fixing.
 - Confirm headers/footers, page numbering, and section transitions look polished.
 - Keep intermediate files organized or remove them after final approval.
