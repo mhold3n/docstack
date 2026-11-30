@@ -28,8 +28,10 @@ SKILL = SKILLS / "technical-writing" / "SKILL.md"
 DOCS_MODE = SKILLS / "docs-mode" / "SKILL.md"
 VOICE_REVIEW = SKILLS / "docs-mode" / "voice-review.md"
 
-TRIGGER_MARKER = "VOICE_REVIEW_TRIGGER:"
-RFC_MARKER = "RFC_SCOPE_TIER:"
+# Agent note: the trigger and tier rules are checked by their sentences. Marker
+# labels must never appear in shipped skill prose.
+LEAKED_MARKERS = ("VOICE_REVIEW_TRIGGER", "RFC_SCOPE_TIER")
+RFC_LINE = "RFCs that carry an argument belong in the middle scope tier (R1 through R9 and G1 through G5)."
 TRIGGER_RULE = (
     "When prose is governed by technical-writing (reports, method justifications, "
     "analysis write-ups, RFCs and READMEs, doc pages, or PR descriptions that carry "
@@ -166,15 +168,15 @@ class DocConsistencyTest(unittest.TestCase):
     def test_chat_prose_trigger_identical_across_three_docs(self) -> None:
         for path in (SKILL, DOCS_MODE, VOICE_REVIEW):
             body = path.read_text(encoding="utf-8")
-            self.assertIn(TRIGGER_MARKER, body, msg=str(path))
+            for marker in LEAKED_MARKERS:
+                self.assertNotIn(marker, body, msg=str(path))
             self.assertIn("The trigger is the skill, not the channel.", body, msg=str(path))
             self.assertIn(TRIGGER_RULE, body, msg=str(path))
 
-    def test_rfc_tier_marker_in_all_three(self) -> None:
-        line = "RFCs that carry an argument belong in the middle scope tier (R1 through R9 and G1 through G5)."
+    def test_rfc_tier_sentence_in_all_three(self) -> None:
         for path in (SKILL, DOCS_MODE, VOICE_REVIEW):
-            self.assertIn(RFC_MARKER, path.read_text(encoding="utf-8"), msg=str(path))
-            self.assertIn(line, path.read_text(encoding="utf-8"), msg=str(path))
+            body = path.read_text(encoding="utf-8")
+            self.assertIn(RFC_LINE, body, msg=str(path))
 
     def test_voice_review_lists_server_tools(self) -> None:
         exposed = _tools_from_server()

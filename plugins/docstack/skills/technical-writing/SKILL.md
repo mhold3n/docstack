@@ -10,7 +10,7 @@ disable-model-invocation: true
 
 **Scope.** Three tiers, so no rule is applied to prose it was not derived from.
 - **Reports, method choices, analysis write-ups, and explanations of a model.** Every rule applies, R1 to R18 and G1 to G5, and the forensic zone check applies.
-- **READMEs, how-to pages, doc pages, PR descriptions, and RFCs that carry an argument.** R1 to R9 and G1 to G5 apply. R10 to R18 (report structure) and the zone check do not, except G1. **RFC_SCOPE_TIER:** RFCs that carry an argument belong in the middle scope tier (R1 through R9 and G1 through G5).
+- **READMEs, how-to pages, doc pages, PR descriptions, and RFCs that carry an argument.** R1 to R9 and G1 to G5 apply. R10 to R18 (report structure) and the zone check do not, except G1. RFCs that carry an argument belong in the middle scope tier (R1 through R9 and G1 through G5).
 - **API reference, commit messages, and UI strings.** None of this skill applies. Follow the target's conventions plus the unslop rules kept below. No voice review runs.
 
 **Authority.** This file outranks `unslop` where the "Unslop" section below says so, and both outrank the voice profile. The voice MCP reads R1 to R18, G1 to G5, and that section from this file at review time, so the reviewer and the drafter use the same text.
@@ -36,7 +36,7 @@ Variation inside the forensic pattern is allowed and used on purpose; under-vari
 
 ## Voice review step (runs in the writing turn)
 
-After drafting and before returning prose, run the voice review step defined in [`../docs-mode/voice-review.md`](../docs-mode/voice-review.md), in the same turn. **VOICE_REVIEW_TRIGGER:** The trigger is the skill, not the channel. When prose is governed by technical-writing (reports, method justifications, analysis write-ups, RFCs and READMEs, doc pages, or PR descriptions that carry an argument, and a drafted passage a user asks for even if returned in chat) the voice review runs. Ordinary conversational replies, status messages, commit messages, API reference, and UI strings do not invoke technical-writing and get no review. The reviewer cites only the rule ids in this file, plus `voice:` notes that no rule contradicts. It measures the forensic zone of the two reference reports itself, and it lists any voice note it dropped because a rule here overrides it. Do not re-judge a dropped note. For deliberate variation before drafting, see [Variation levers (before drafting)](#variation-levers-before-drafting).
+After drafting and before returning prose, run the voice review step defined in [`../docs-mode/voice-review.md`](../docs-mode/voice-review.md), in the same turn. The trigger is the skill, not the channel. When prose is governed by technical-writing (reports, method justifications, analysis write-ups, RFCs and READMEs, doc pages, or PR descriptions that carry an argument, and a drafted passage a user asks for even if returned in chat) the voice review runs. Ordinary conversational replies, status messages, commit messages, API reference, and UI strings do not invoke technical-writing and get no review. The reviewer cites only the rule ids in this file, plus `voice:` notes that no rule contradicts. It measures the forensic zone of the two reference reports itself, and it lists any voice note it dropped because a rule here overrides it. Do not re-judge a dropped note. For deliberate variation before drafting, see [Variation levers (before drafting)](#variation-levers-before-drafting).
 
 ## Argument shape
 
