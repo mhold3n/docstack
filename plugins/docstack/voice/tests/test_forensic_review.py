@@ -256,6 +256,12 @@ class McpJobTest(unittest.TestCase):
     def setUp(self) -> None:
         self.original = voice_core.review_text
         self.addCleanup(setattr, voice_core, "review_text", self.original)
+        # Agent note: job threads write receipts under server.ROOT. Keep them out of the real voice root.
+        self._receipt_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._receipt_tmp.cleanup)
+        original_root = server.ROOT
+        server.ROOT = Path(self._receipt_tmp.name)
+        self.addCleanup(setattr, server, "ROOT", original_root)
         server._JOBS.clear()
         self.addCleanup(server._JOBS.clear)
 
