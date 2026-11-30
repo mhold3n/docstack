@@ -30,6 +30,7 @@ import math
 import os
 import select
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -40,8 +41,10 @@ from typing import Any
 LIB = Path(__file__).resolve().parents[1] / "lib"
 MCP = Path(__file__).resolve().parents[1] / "mcp"
 SERVER_PY = MCP / "server.py"
-PYTHON = "/Users/maxholden/.cursor/voice/.venv/bin/python"
-VOICE_ROOT = os.environ.get("CURSOR_VOICE_ROOT", "/tmp/swarm-b-server-root")
+# Agent note: subprocess servers run under the interpreter that runs this test, so the
+# tests need no hard-coded venv. The corpus root defaults to the live one, as the server does.
+PYTHON = sys.executable
+VOICE_ROOT = os.environ.get("CURSOR_VOICE_ROOT", str(Path.home() / ".cursor" / "voice"))
 
 sys.path.insert(0, str(LIB))
 sys.path.insert(0, str(MCP))
@@ -405,6 +408,12 @@ class JobIdTest(unittest.TestCase):
     def setUp(self) -> None:
         self.original = voice_core.review_text
         self.addCleanup(setattr, voice_core, "review_text", self.original)
+        # Agent note: job threads write receipts under server.ROOT. Keep them out of the real voice root.
+        self._receipt_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._receipt_tmp.cleanup)
+        original_root = server.ROOT
+        server.ROOT = Path(self._receipt_tmp.name)
+        self.addCleanup(setattr, server, "ROOT", original_root)
         server._JOBS.clear()
         self.addCleanup(server._JOBS.clear)
         release = threading.Event()
@@ -434,6 +443,12 @@ class JobTableEvictionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.original_review = voice_core.review_text
         self.addCleanup(setattr, voice_core, "review_text", self.original_review)
+        # Agent note: job threads write receipts under server.ROOT. Keep them out of the real voice root.
+        self._receipt_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._receipt_tmp.cleanup)
+        original_root = server.ROOT
+        server.ROOT = Path(self._receipt_tmp.name)
+        self.addCleanup(setattr, server, "ROOT", original_root)
         self.original_max = server._FINISHED_MAX
         self.addCleanup(setattr, server, "_FINISHED_MAX", self.original_max)
         self.original_age = server._FINISHED_MAX_AGE_SEC

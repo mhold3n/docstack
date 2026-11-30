@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -204,25 +205,73 @@ def _evict_finished_locked(now: float) -> None:
             del _JOBS[jid]
 
 
-def _run_job(job_id: str, text: str, path: str) -> None:
+def _run_job(job_id: str, text: str, path: str, root: Path | None = None) -> None:
     """Thread body: run the full review and store the result or the error.
 
     If the job was cleared from the table (tests, or a future restart of this
-    row) the result is dropped rather than crashing the thread.
+    row) the result is dropped rather than crashing the thread. ``root`` is bound
+    when the job starts, so a receipt always lands in the root that was current
+    then, even if the global ``ROOT`` changes while the job runs.
     """
+    root = root or ROOT
     try:
         outcome: dict[str, Any] = {
             "status": "done",
-            "result": voice_core.review_text(text, path=path, root=ROOT),
+            "result": voice_core.review_text(text, path=path, root=root),
         }
     except Exception as exc:  # noqa: BLE001  stored, then surfaced by get_review
         outcome = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    # Agent note: the receipt is written before the table lookup so the turn gate
+    # can verify a finished review even after this process evicts the job.
+    _write_receipt(job_id, text, path, outcome, root)
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
         if job is None:
             return
         job.update(outcome)
         job["finished"] = time.time()
+
+
+def _write_receipt(
+    job_id: str, text: str, path: str, outcome: dict[str, Any], root: Path
+) -> None:
+    """Persist a small receipt for one finished job under ``.cache/review-receipts``.
+
+    Agent note: the receipt holds status, the SHA-256 of the reviewed text, and
+    the job id. It never holds the review result. The stop hook
+    (``plugins/docstack/hooks/voice-turn-gate.py``) reads these files to check
+    that the last draft of a governed turn was reviewed to ``done``. A status of
+    ``done`` whose result carries an ``error`` key is recorded as ``failed``.
+    Write errors go to stderr only, because stdout carries the JSON-RPC stream.
+    """
+    result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+    status = str(outcome["status"])
+    reason = outcome.get("error")
+    if status == "done" and result.get("error"):
+        status = "failed"
+        reason = str(result["error"])
+    receipt: dict[str, Any] = {
+        "job_id": job_id,
+        "status": status,
+        "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "path": path,
+        "finished_at": time.time(),
+    }
+    if reason:
+        receipt["reason"] = str(reason)
+    target = receipt_dir(root) / f"{job_id}.json"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(receipt), encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError as exc:
+        print(f"review receipt not written for {job_id}: {exc}", file=sys.stderr)
+
+
+def receipt_dir(root: Path) -> Path:
+    """Directory holding review receipts. The stop hook computes the same path."""
+    return root / ".cache" / "review-receipts"
 
 
 def start_review(text: str, path: str) -> dict[str, Any]:
@@ -238,7 +287,10 @@ def start_review(text: str, path: str) -> dict[str, Any]:
         _evict_finished_locked(time.time())
         _JOBS[job_id] = {"status": "running", "started": time.time()}
     threading.Thread(
-        target=_run_job, args=(job_id, text, path), daemon=True, name=f"review-{job_id}"
+        target=_run_job,
+        args=(job_id, text, path, ROOT),
+        daemon=True,
+        name=f"review-{job_id}",
     ).start()
     return {"job_id": job_id, "status": "running", "reused": False}
 
